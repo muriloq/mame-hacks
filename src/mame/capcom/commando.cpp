@@ -181,6 +181,17 @@ namespace {
 constexpr uint8_t DUAL_STICK_ROUNDS = 3;
 constexpr uint8_t DUAL_STICK_SHOT_INTERVAL = 3;
 constexpr uint8_t DUAL_STICK_SHOT_LIFETIME = 23;
+constexpr int ORIGINAL_BULLETS = 6;
+constexpr int EXTRA_BULLETS = 4;
+constexpr int BULLET_SLOTS = ORIGINAL_BULLETS + EXTRA_BULLETS;
+constexpr int GRENADE_SLOTS = 8;
+constexpr offs_t BULLET_BYTES = 0x20;
+constexpr offs_t SPRITE_BYTES = 4;
+constexpr offs_t ORIGINAL_BULLET_RAM = 0xe200;
+constexpr offs_t ORIGINAL_BULLET_SPRITES = 0xff48;
+constexpr offs_t ORIGINAL_GRENADE_SPRITES = ORIGINAL_BULLET_SPRITES + ORIGINAL_BULLETS * SPRITE_BYTES;
+constexpr offs_t PROJECTILE_RAM = 0xc100;
+constexpr offs_t PROJECTILE_SPRITES = 0xc400;
 
 class commando_state : public driver_device
 {
@@ -197,6 +208,7 @@ public:
 		m_colorram(*this, "colorram%u", 1U),
 		m_decrypted_opcodes(*this, "decrypted_opcodes"),
 		m_irqprom(*this, "irqprom"),
+		m_p1(*this, "P1"),
 		m_dual_stick(*this, "DUAL_STICK"),
 		m_aim(*this, "AIM")
 	{ }
@@ -226,13 +238,19 @@ private:
 	required_shared_ptr<uint8_t> m_decrypted_opcodes;
 	required_region_ptr<uint8_t> m_irqprom;
 
+	required_ioport m_p1;
 	optional_ioport m_dual_stick;
 	optional_ioport m_aim;
 	bool m_aim_held = false;
+	bool m_name_aim_held = false;
 	u64 m_aim_next_fire = 0;
 	uint8_t m_aim_angle = 0xff;
 	u64 m_shot_pose_until = 0;
 	uint8_t m_shot_angle = 0;
+	bool m_has_expanded_bullets = false;
+	uint8_t m_extra_bullet_ram[EXTRA_BULLETS * BULLET_BYTES]{};
+	uint8_t m_extra_bullet_sprites[EXTRA_BULLETS * SPRITE_BYTES]{};
+	uint8_t m_extra_bullet_buffer[EXTRA_BULLETS * SPRITE_BYTES]{};
 
 	// video-related
 	tilemap_t *m_bg_tilemap = nullptr;
@@ -248,7 +266,11 @@ private:
 	void scrollx_w(offs_t offset, uint8_t data);
 	void scrolly_w(offs_t offset, uint8_t data);
 	void control_w(uint8_t data);
+	void sprite_latch_w(uint8_t data);
 	bool dual_stick_active(address_space &program);
+	bool expanded_bullets_active(address_space &program);
+	void install_expanded_bullets(address_space &program);
+	uint8_t p1_r();
 	uint8_t aim_angle_r();
 	uint8_t aim_fire_r();
 	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
@@ -261,6 +283,7 @@ private:
 	IRQ_CALLBACK_MEMBER(maincpu_acknowledge_irq);
 	IRQ_CALLBACK_MEMBER(audiocpu_acknowledge_irq);
 	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry);
 
 	void main_map(address_map &map) ATTR_COLD;
 	void decrypted_opcodes_map(address_map &map) ATTR_COLD;
@@ -337,31 +360,63 @@ void commando_state::video_start()
 
 void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
-	uint8_t *spriteram = m_spriteram->buffer();
+	const uint8_t *const spriteram = m_spriteram->buffer();
 
-	for (int offs = m_spriteram->bytes() - 4; offs >= 0; offs -= 4)
+	for (int offs = m_spriteram->bytes() - SPRITE_BYTES; offs >= 0; offs -= SPRITE_BYTES)
 	{
-		// bit 1 of attr is not used
-		int const attr = spriteram[offs + 1];
-		int const bank = (attr & 0xc0) >> 6;
-		int const code = spriteram[offs] + 256 * bank;
-		int const color = (attr & 0x30) >> 4;
-		int flipx = attr & 0x04;
-		int flipy = attr & 0x08;
-		int sx = spriteram[offs + 3] - ((attr & 0x01) << 8);
-		int sy = spriteram[offs + 2];
-
-		if (flip_screen())
+		draw_sprite(bitmap, cliprect, spriteram + offs);
+		// Insert the extra bullets between the original bullets and grenades.
+		if (m_dual_stick && offs == ORIGINAL_GRENADE_SPRITES - 0xfe00)
 		{
-			sx = 240 - sx;
-			sy = 240 - sy;
-			flipx = !flipx;
-			flipy = !flipy;
+			for (int extra = EXTRA_BULLETS - 1; extra >= 0; --extra)
+			{
+				const uint8_t *const entry = m_extra_bullet_buffer + extra * SPRITE_BYTES;
+				if (entry[2])
+					draw_sprite(bitmap, cliprect, entry);
+			}
 		}
-
-		if (bank < 3)
-			m_gfxdecode->gfx(2)->transpen(bitmap, cliprect, code, color, flipx, flipy, sx, sy, 15);
 	}
+}
+
+void commando_state::draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry)
+{
+	// bit 1 of attr is not used
+	int const attr = entry[1];
+	int const bank = (attr & 0xc0) >> 6;
+	int const code = entry[0] + 256 * bank;
+	int const color = (attr & 0x30) >> 4;
+	int flipx = attr & 0x04;
+	int flipy = attr & 0x08;
+	int sx = entry[3] - ((attr & 0x01) << 8);
+	int sy = entry[2];
+
+	if (flip_screen())
+	{
+		sx = 240 - sx;
+		sy = 240 - sy;
+		flipx = !flipx;
+		flipy = !flipy;
+	}
+
+	if (bank < 3)
+		m_gfxdecode->gfx(2)->transpen(bitmap, cliprect, code, color, flipx, flipy, sx, sy, 15);
+}
+
+void commando_state::sprite_latch_w(uint8_t data)
+{
+	m_spriteram->copy();
+	if (!m_dual_stick)
+		return;
+
+	if (!expanded_bullets_active(m_maincpu->space(AS_PROGRAM)))
+	{
+		std::fill(std::begin(m_extra_bullet_ram), std::end(m_extra_bullet_ram), 0);
+		std::fill(std::begin(m_extra_bullet_sprites), std::end(m_extra_bullet_sprites), 0);
+	}
+	std::copy(std::begin(m_extra_bullet_sprites), std::end(m_extra_bullet_sprites), m_extra_bullet_buffer);
+	for (int i = 0; i < EXTRA_BULLETS; ++i)
+		if (!m_extra_bullet_ram[i * BULLET_BYTES])
+			m_extra_bullet_buffer[i * SPRITE_BYTES + 2] = 0;
 }
 
 uint32_t commando_state::screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
@@ -381,6 +436,73 @@ bool commando_state::dual_stick_active(address_space &program)
 	return m_dual_stick->read() && (program.read_byte(0xe000) == 3) && !BIT(program.read_byte(0xe019), 0);
 }
 
+bool commando_state::expanded_bullets_active(address_space &program)
+{
+	return m_has_expanded_bullets && dual_stick_active(program) && program.read_byte(0xe001) == 4;
+}
+
+void commando_state::install_expanded_bullets(address_space &program)
+{
+	struct operand
+	{
+		offs_t address;
+		uint8_t original;
+		uint8_t replacement;
+	};
+	static constexpr operand patches[] = {
+		// Enemy collision checks, including the destructible obstacles and projectiles.
+		{ 0x1d83, 0xe2, PROJECTILE_RAM >> 8 },
+		{ 0x1d88, ORIGINAL_BULLETS, BULLET_SLOTS },
+		{ 0x3525, 0xe2, PROJECTILE_RAM >> 8 },
+		{ 0x352a, ORIGINAL_BULLETS, BULLET_SLOTS },
+		{ 0xaf2b, 0xe2, PROJECTILE_RAM >> 8 },
+		{ 0xaf2d, ORIGINAL_BULLETS, BULLET_SLOTS },
+		// Projectile update loop, including its eight existing grenade records.
+		{ 0x8e9d, 0xe2, PROJECTILE_RAM >> 8 },
+		{ 0x8e9f, ORIGINAL_BULLETS + GRENADE_SLOTS, BULLET_SLOTS + GRENADE_SLOTS },
+		{ 0x8ea5, 0x48, PROJECTILE_SPRITES & 0xff },
+		{ 0x8ea6, 0xff, PROJECTILE_SPRITES >> 8 },
+		// Find an empty slot when the player fires.
+		{ 0x9372, 0xe2, PROJECTILE_RAM >> 8 },
+		{ 0x9377, ORIGINAL_BULLETS, BULLET_SLOTS },
+	};
+	for (const operand &patch : patches)
+	{
+		if (program.read_byte(patch.address) != patch.original)
+		{
+			logerror("Expanded bullets require the original Commando (World) projectile code\n");
+			return;
+		}
+	}
+
+	// Alias the original bullet and grenade RAM on either side of the new
+	// slots. Other game routines can still reach the original addresses.
+	constexpr offs_t extra_ram = PROJECTILE_RAM + ORIGINAL_BULLETS * BULLET_BYTES;
+	constexpr offs_t grenade_ram = PROJECTILE_RAM + BULLET_SLOTS * BULLET_BYTES;
+	program.install_ram(PROJECTILE_RAM, extra_ram - 1, program.get_write_ptr(ORIGINAL_BULLET_RAM));
+	program.install_ram(extra_ram, grenade_ram - 1, m_extra_bullet_ram);
+	program.install_ram(grenade_ram, grenade_ram + GRENADE_SLOTS * BULLET_BYTES - 1,
+		program.get_write_ptr(ORIGINAL_BULLET_RAM + ORIGINAL_BULLETS * BULLET_BYTES));
+
+	constexpr offs_t extra_sprites = PROJECTILE_SPRITES + ORIGINAL_BULLETS * SPRITE_BYTES;
+	constexpr offs_t grenade_sprites = PROJECTILE_SPRITES + BULLET_SLOTS * SPRITE_BYTES;
+	program.install_ram(PROJECTILE_SPRITES, extra_sprites - 1, program.get_write_ptr(ORIGINAL_BULLET_SPRITES));
+	program.install_ram(extra_sprites, grenade_sprites - 1, m_extra_bullet_sprites);
+	program.install_ram(grenade_sprites, grenade_sprites + GRENADE_SLOTS * SPRITE_BYTES - 1,
+		program.get_write_ptr(ORIGINAL_GRENADE_SPRITES));
+
+	for (const operand &patch : patches)
+	{
+		program.install_read_tap(patch.address, patch.address, "expanded_bullets",
+			[this, &program, value = patch.replacement](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				if (!machine().side_effects_disabled() && expanded_bullets_active(program))
+					data = value;
+			});
+	}
+	m_has_expanded_bullets = true;
+}
+
 uint8_t commando_state::aim_angle_r()
 {
 	address_space &program = m_maincpu->space(AS_PROGRAM);
@@ -395,6 +517,24 @@ uint8_t commando_state::aim_angle_r()
 		m_shot_pose_until = m_screen->frame_number() + 8;
 	}
 	return angle;
+}
+
+uint8_t commando_state::p1_r()
+{
+	uint8_t const original = m_p1->read();
+	if (!m_dual_stick || machine().side_effects_disabled())
+		return original;
+
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	uint8_t const angle = program.read_byte(0x8b30 + (m_aim->read() & 0x0f));
+	bool const pressed = !m_name_aim_held && angle != 0xff;
+	m_name_aim_held = angle != 0xff;
+
+	// Initial entry uses the original shoot button to select a letter. Give
+	// the right stick the same single press, without changing letter movement.
+	if (pressed && dual_stick_active(program) && program.read_byte(0xe001) == 9)
+		return original & ~0x10;
+	return original;
 }
 
 void commando_state::player_sprite_r(address_space &program, offs_t offset, uint8_t &data)
@@ -462,7 +602,6 @@ void commando_state::aim_burst_operand_r(address_space &program, offs_t offset, 
 		return;
 
 	// Substitute only the immediate operands read by the aimed burst routine.
-	// The original routine still allocates, updates and frees its six bullets.
 	switch (offset)
 	{
 	case 0x9351:
@@ -489,7 +628,10 @@ void commando_state::aim_shot_queue_r(address_space &program, uint8_t &data)
 
 	// When the next shot is due, let it wait for a free slot instead of
 	// letting the original allocator discard it. The queued count stays put.
-	for (offs_t slot = 0xe200; slot < 0xe2c0; slot += 0x20)
+	bool const expanded = expanded_bullets_active(program);
+	offs_t const base = expanded ? PROJECTILE_RAM : ORIGINAL_BULLET_RAM;
+	int const slots = expanded ? BULLET_SLOTS : ORIGINAL_BULLETS;
+	for (offs_t slot = base; slot < base + slots * BULLET_BYTES; slot += BULLET_BYTES)
 		if (!program.read_byte(slot))
 			return;
 
@@ -500,13 +642,13 @@ void commando_state::main_map(address_map &map)
 {
 	map(0x0000, 0xbfff).rom();
 	map(0xc000, 0xc000).portr("SYSTEM");
-	map(0xc001, 0xc001).portr("P1");
+	map(0xc001, 0xc001).r(FUNC(commando_state::p1_r));
 	map(0xc002, 0xc002).portr("P2");
 	map(0xc003, 0xc003).portr("DSW1");
 	map(0xc004, 0xc004).portr("DSW2");
 	map(0xc800, 0xc800).w("soundlatch", FUNC(generic_latch_8_device::write));
 	map(0xc804, 0xc804).w(FUNC(commando_state::control_w));
-	map(0xc806, 0xc806).w(m_spriteram, FUNC(buffered_spriteram8_device::write));
+	map(0xc806, 0xc806).w(FUNC(commando_state::sprite_latch_w));
 	map(0xc808, 0xc809).w(FUNC(commando_state::scrollx_w));
 	map(0xc80a, 0xc80b).w(FUNC(commando_state::scrolly_w));
 	map(0xd000, 0xd3ff).ram().w(FUNC(commando_state::videoram_w<1>)).share(m_videoram[1]);
@@ -720,10 +862,14 @@ void commando_state::machine_start()
 	if (m_dual_stick)
 	{
 		save_item(NAME(m_aim_held));
+		save_item(NAME(m_name_aim_held));
 		save_item(NAME(m_aim_next_fire));
 		save_item(NAME(m_aim_angle));
 		save_item(NAME(m_shot_pose_until));
 		save_item(NAME(m_shot_angle));
+		save_item(NAME(m_extra_bullet_ram));
+		save_item(NAME(m_extra_bullet_sprites));
+		save_item(NAME(m_extra_bullet_buffer));
 	}
 }
 
@@ -734,10 +880,14 @@ void commando_state::machine_reset()
 	m_scroll_y[0] = 0;
 	m_scroll_y[1] = 0;
 	m_aim_held = false;
+	m_name_aim_held = false;
 	m_aim_next_fire = 0;
 	m_aim_angle = 0xff;
 	m_shot_pose_until = 0;
 	m_shot_angle = 0;
+	std::fill(std::begin(m_extra_bullet_ram), std::end(m_extra_bullet_ram), 0);
+	std::fill(std::begin(m_extra_bullet_sprites), std::end(m_extra_bullet_sprites), 0);
+	std::fill(std::begin(m_extra_bullet_buffer), std::end(m_extra_bullet_buffer), 0);
 }
 
 
@@ -1262,6 +1412,7 @@ void commando_state::init_commando()
 		rom[0x933c] = 0xc0;
 		rom[0x9392] = 0x05;
 		rom[0x9393] = 0xc0;
+		install_expanded_bullets(program);
 	}
 }
 
