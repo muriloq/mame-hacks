@@ -185,13 +185,16 @@ public:
 		driver_device(mconfig, type, tag),
 		m_maincpu(*this, "maincpu"),
 		m_audiocpu(*this, "audiocpu"),
+		m_screen(*this, "screen"),
 		m_gfxdecode(*this, "gfxdecode"),
 		m_palette(*this, "palette"),
 		m_spriteram(*this, "spriteram"),
 		m_videoram(*this, "videoram%u", 1U),
 		m_colorram(*this, "colorram%u", 1U),
 		m_decrypted_opcodes(*this, "decrypted_opcodes"),
-		m_irqprom(*this, "irqprom")
+		m_irqprom(*this, "irqprom"),
+		m_dual_stick(*this, "DUAL_STICK"),
+		m_aim(*this, "AIM")
 	{ }
 
 	void init_spaceinv();
@@ -208,6 +211,7 @@ private:
 	// devices
 	required_device<cpu_device> m_maincpu;
 	required_device<cpu_device> m_audiocpu;
+	required_device<screen_device> m_screen;
 	required_device<gfxdecode_device> m_gfxdecode;
 	required_device<palette_device> m_palette;
 	required_device<buffered_spriteram8_device> m_spriteram;
@@ -217,6 +221,12 @@ private:
 	required_shared_ptr_array<uint8_t, 2> m_colorram;
 	required_shared_ptr<uint8_t> m_decrypted_opcodes;
 	required_region_ptr<uint8_t> m_irqprom;
+
+	optional_ioport m_dual_stick;
+	optional_ioport m_aim;
+	bool m_aim_held = false;
+	u64 m_aim_next_fire = 0;
+	uint8_t m_aim_angle = 0xff;
 
 	// video-related
 	tilemap_t *m_bg_tilemap = nullptr;
@@ -232,6 +242,9 @@ private:
 	void scrollx_w(offs_t offset, uint8_t data);
 	void scrolly_w(offs_t offset, uint8_t data);
 	void control_w(uint8_t data);
+	bool dual_stick_active(address_space &program);
+	uint8_t aim_angle_r();
+	uint8_t aim_fire_r();
 	TILE_GET_INFO_MEMBER(get_bg_tile_info);
 	TILE_GET_INFO_MEMBER(get_fg_tile_info);
 	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
@@ -353,6 +366,56 @@ uint32_t commando_state::screen_update(screen_device &screen, bitmap_ind16 &bitm
 
 // Memory Maps
 
+bool commando_state::dual_stick_active(address_space &program)
+{
+	// World RAM: game mode 3 is a real game, and bit 0 selects player two.
+	return m_dual_stick->read() && (program.read_byte(0xe000) == 3) && !BIT(program.read_byte(0xe019), 0);
+}
+
+uint8_t commando_state::aim_angle_r()
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	return (m_aim_angle != 0xff && dual_stick_active(program)) ? m_aim_angle : program.read_byte(0xe102);
+}
+
+uint8_t commando_state::aim_fire_r()
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	uint8_t const original = program.read_byte(0xe00c);
+	if (machine().side_effects_disabled())
+		return original;
+
+	if (!dual_stick_active(program))
+	{
+		m_aim_held = false;
+		m_aim_angle = 0xff;
+		return original;
+	}
+
+	// Use the game's movement-to-angle table, including its diagonal ordering.
+	uint8_t const angle = program.read_byte(0x8b30 + (m_aim->read() & 0x0f));
+	bool const was_held = m_aim_held;
+	m_aim_held = angle != 0xff;
+	uint8_t const queued = program.read_byte(0xe089);
+	if (!queued)
+		m_aim_angle = 0xff;
+	if (!m_aim_held)
+		return original;
+
+	if (m_aim_angle != 0xff || ((original & 7) == 1))
+		m_aim_angle = angle;
+
+	u64 const frame = m_screen->frame_number();
+	if (!was_held || frame >= m_aim_next_fire)
+	{
+		m_aim_next_fire = frame + 12;
+		// Present a fresh press to the original burst scheduler.
+		m_aim_angle = angle;
+		return (original & ~7) | 1;
+	}
+	return original;
+}
+
 void commando_state::main_map(address_map &map)
 {
 	map(0x0000, 0xbfff).rom();
@@ -465,6 +528,21 @@ static INPUT_PORTS_START( commando )
 	PORT_DIPSETTING(    0xc0, DEF_STR( Cocktail ) )
 INPUT_PORTS_END
 
+static INPUT_PORTS_START( commando_world )
+	PORT_INCLUDE(commando)
+
+	PORT_START("DUAL_STICK")
+	PORT_CONFNAME( 0x01, 0x00, "Dual Stick (P1)" )
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING(    0x01, DEF_STR( On ) )
+
+	PORT_START("AIM")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_RIGHT ) PORT_8WAY PORT_NAME("P1 Aim Right")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_8WAY PORT_NAME("P1 Aim Left")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_8WAY PORT_NAME("P1 Aim Down")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_8WAY PORT_NAME("P1 Aim Up")
+INPUT_PORTS_END
+
 static INPUT_PORTS_START( commandou )
 	PORT_INCLUDE(commando)
 
@@ -559,6 +637,12 @@ void commando_state::machine_start()
 	save_item(NAME(m_scroll_x));
 	save_item(NAME(m_scroll_y));
 	save_item(NAME(m_irq_vector));
+	if (m_dual_stick)
+	{
+		save_item(NAME(m_aim_held));
+		save_item(NAME(m_aim_next_fire));
+		save_item(NAME(m_aim_angle));
+	}
 }
 
 void commando_state::machine_reset()
@@ -567,6 +651,9 @@ void commando_state::machine_reset()
 	m_scroll_x[1] = 0;
 	m_scroll_y[0] = 0;
 	m_scroll_y[1] = 0;
+	m_aim_held = false;
+	m_aim_next_fire = 0;
+	m_aim_angle = 0xff;
 }
 
 
@@ -1056,6 +1143,26 @@ void commando_state::init_commando()
 		uint8_t src = rom[A];
 		m_decrypted_opcodes[A] = (src & 0x11) | ((src & 0xe0) >> 4) | ((src & 0x0e) << 4);
 	}
+
+	if (m_dual_stick)
+	{
+		// Only redirect the two LD A,(nn) operands in the World program.
+		// The Z80 reads operands from AS_PROGRAM, not the decrypted opcode map.
+		if (m_decrypted_opcodes[0x933a] != 0x3a || rom[0x933b] != 0x0c || rom[0x933c] != 0xe0
+			|| m_decrypted_opcodes[0x9391] != 0x3a || rom[0x9392] != 0x02 || rom[0x9393] != 0xe1)
+		{
+			logerror("Dual Stick requires the original Commando (World) program ROM\n");
+			return;
+		}
+
+		address_space &program = m_maincpu->space(AS_PROGRAM);
+		program.install_read_handler(0xc005, 0xc005, read8smo_delegate(*this, FUNC(commando_state::aim_angle_r)));
+		program.install_read_handler(0xc006, 0xc006, read8smo_delegate(*this, FUNC(commando_state::aim_fire_r)));
+		rom[0x933b] = 0x06;
+		rom[0x933c] = 0xc0;
+		rom[0x9392] = 0x05;
+		rom[0x9393] = 0xc0;
+	}
 }
 
 void commando_state::init_spaceinv()
@@ -1075,7 +1182,7 @@ void commando_state::init_spaceinv()
 
 // Game Drivers
 
-GAME( 1985, commando,   0,        commando, commando, commando_state, init_commando, ROT270, "Capcom",                         "Commando (World)",                 MACHINE_SUPPORTS_SAVE )
+GAME( 1985, commando,   0,        commando, commando_world, commando_state, init_commando, ROT270, "Capcom",                   "Commando (World)",                 MACHINE_SUPPORTS_SAVE )
 GAME( 1985, commandou,  commando, commando, commandou,commando_state, init_commando, ROT270, "Capcom (Data East USA license)", "Commando (US set 1)",              MACHINE_SUPPORTS_SAVE )
 GAME( 1985, commandou2, commando, commando, commando, commando_state, init_commando, ROT270, "Capcom (Data East USA license)", "Commando (US set 2)",              MACHINE_SUPPORTS_SAVE )
 GAME( 1985, commandoj,  commando, commando, commando, commando_state, init_commando, ROT270, "Capcom",                         "Senjou no Ookami (Japan)",         MACHINE_SUPPORTS_SAVE )
