@@ -303,6 +303,7 @@ private:
 	uint8_t aim_fire_r();
 	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
 	void aim_shot_queue_r(address_space &program, uint8_t &data);
+	void initials_fire_r(address_space &program, uint8_t &data);
 	void player_sprite_r(address_space &program, offs_t offset, uint8_t &data);
 	TILE_GET_INFO_MEMBER(get_bg_tile_info);
 	TILE_GET_INFO_MEMBER(get_fg_tile_info);
@@ -971,6 +972,29 @@ void commando_state::aim_shot_queue_r(address_space &program, uint8_t &data)
 			return;
 
 	data = 0;
+}
+
+void commando_state::initials_fire_r(address_space &program, uint8_t &data)
+{
+	// The ROM already checks for a fresh press. Intercept only that check in
+	// the initials routine, which normally allows four shots in flight.
+	if (m_maincpu->pcbase() != 0x9ae8 || (data & 7) != 1 || machine().side_effects_disabled())
+		return;
+
+	// Don't let a right-stick direction confirm a letter if the controller
+	// also reports it through the assigned fire input.
+	if (dual_stick_active(program) && (m_aim->read() & 0x0f))
+	{
+		data &= ~7;
+		return;
+	}
+
+	for (offs_t shot = 0xe200; shot < 0xe240; shot += 0x10)
+		if (program.read_byte(shot))
+		{
+			data &= ~7;
+			return;
+		}
 }
 
 void commando_state::main_map(address_map &map)
@@ -1747,6 +1771,12 @@ void commando_state::init_commando()
 		address_space &program = m_maincpu->space(AS_PROGRAM);
 		program.install_read_handler(0xc005, 0xc005, read8smo_delegate(*this, FUNC(commando_state::aim_angle_r)));
 		program.install_read_handler(0xc006, 0xc006, read8smo_delegate(*this, FUNC(commando_state::aim_fire_r)));
+		program.install_read_tap(0xe00c, 0xe014, "initials_fire",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				if (offset == 0xe00c || offset == 0xe014)
+					initials_fire_r(program, data);
+			});
 		program.install_read_tap(0x9351, 0x93b8, "aim_burst_operands",
 			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
 			{
