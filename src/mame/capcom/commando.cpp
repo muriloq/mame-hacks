@@ -178,6 +178,10 @@ Notes:
 
 namespace {
 
+constexpr uint8_t DUAL_STICK_ROUNDS = 3;
+constexpr uint8_t DUAL_STICK_SHOT_INTERVAL = 3;
+constexpr uint8_t DUAL_STICK_SHOT_LIFETIME = 23;
+
 class commando_state : public driver_device
 {
 public:
@@ -247,6 +251,8 @@ private:
 	bool dual_stick_active(address_space &program);
 	uint8_t aim_angle_r();
 	uint8_t aim_fire_r();
+	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
+	void aim_shot_queue_r(address_space &program, uint8_t &data);
 	void player_sprite_r(address_space &program, offs_t offset, uint8_t &data);
 	TILE_GET_INFO_MEMBER(get_bg_tile_info);
 	TILE_GET_INFO_MEMBER(get_fg_tile_info);
@@ -440,15 +446,54 @@ uint8_t commando_state::aim_fire_r()
 		m_aim_angle = angle;
 
 	u64 const frame = m_screen->frame_number();
-	if (!was_held || frame >= m_aim_next_fire)
+	if (!queued && (!was_held || frame >= m_aim_next_fire))
 	{
-		// A burst is two rounds, with four frames between rounds.
-		m_aim_next_fire = frame + 8;
-		// Present a fresh press to the original burst scheduler.
+		// Start a fresh burst without adding to a burst still being fired.
+		m_aim_next_fire = frame + DUAL_STICK_ROUNDS * DUAL_STICK_SHOT_INTERVAL;
 		m_aim_angle = angle;
 		return (original & ~7) | 1;
 	}
 	return original;
+}
+
+void commando_state::aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data)
+{
+	if (m_aim_angle == 0xff || machine().side_effects_disabled())
+		return;
+
+	// Substitute only the immediate operands read by the aimed burst routine.
+	// The original routine still allocates, updates and frees its six bullets.
+	switch (offset)
+	{
+	case 0x9351:
+		if (m_maincpu->pcbase() == 0x9350 && dual_stick_active(program))
+			data = DUAL_STICK_ROUNDS;
+		break;
+	case 0x936a:
+		if (m_maincpu->pcbase() == 0x9369 && dual_stick_active(program))
+			data = DUAL_STICK_SHOT_INTERVAL;
+		break;
+	case 0x93b8:
+		if (m_maincpu->pcbase() == 0x93b5 && dual_stick_active(program))
+			data = DUAL_STICK_SHOT_LIFETIME;
+		break;
+	}
+}
+
+void commando_state::aim_shot_queue_r(address_space &program, uint8_t &data)
+{
+	if (!data || m_aim_angle == 0xff || m_maincpu->pcbase() != 0x9358
+		|| machine().side_effects_disabled() || !dual_stick_active(program)
+		|| program.read_byte(0xe07c) != 1)
+		return;
+
+	// When the next shot is due, let it wait for a free slot instead of
+	// letting the original allocator discard it. The queued count stays put.
+	for (offs_t slot = 0xe200; slot < 0xe2c0; slot += 0x20)
+		if (!program.read_byte(slot))
+			return;
+
+	data = 0;
 }
 
 void commando_state::main_map(address_map &map)
@@ -1188,7 +1233,8 @@ void commando_state::init_commando()
 		// Redirect fire and bullet angle in the World program.
 		// The Z80 reads operands from AS_PROGRAM, not the decrypted opcode map.
 		if (m_decrypted_opcodes[0x933a] != 0x3a || rom[0x933b] != 0x0c || rom[0x933c] != 0xe0
-			|| m_decrypted_opcodes[0x9391] != 0x3a || rom[0x9392] != 0x02 || rom[0x9393] != 0xe1)
+			|| m_decrypted_opcodes[0x9391] != 0x3a || rom[0x9392] != 0x02 || rom[0x9393] != 0xe1
+			|| rom[0x9351] != 2 || rom[0x936a] != 4 || rom[0x93b8] != 19)
 		{
 			logerror("Dual Stick requires the original Commando (World) program ROM\n");
 			return;
@@ -1197,6 +1243,16 @@ void commando_state::init_commando()
 		address_space &program = m_maincpu->space(AS_PROGRAM);
 		program.install_read_handler(0xc005, 0xc005, read8smo_delegate(*this, FUNC(commando_state::aim_angle_r)));
 		program.install_read_handler(0xc006, 0xc006, read8smo_delegate(*this, FUNC(commando_state::aim_fire_r)));
+		program.install_read_tap(0x9351, 0x93b8, "aim_burst_operands",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				aim_burst_operand_r(program, offset, data);
+			});
+		program.install_read_tap(0xe089, 0xe089, "aim_shot_queue",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				aim_shot_queue_r(program, data);
+			});
 		program.install_read_tap(0xe102, 0xe113, "player_shot_pose",
 			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
 			{
