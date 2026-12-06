@@ -227,6 +227,8 @@ private:
 	bool m_aim_held = false;
 	u64 m_aim_next_fire = 0;
 	uint8_t m_aim_angle = 0xff;
+	u64 m_shot_pose_until = 0;
+	uint8_t m_shot_angle = 0;
 
 	// video-related
 	tilemap_t *m_bg_tilemap = nullptr;
@@ -245,6 +247,7 @@ private:
 	bool dual_stick_active(address_space &program);
 	uint8_t aim_angle_r();
 	uint8_t aim_fire_r();
+	void player_sprite_r(address_space &program, offs_t offset, uint8_t &data);
 	TILE_GET_INFO_MEMBER(get_bg_tile_info);
 	TILE_GET_INFO_MEMBER(get_fg_tile_info);
 	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
@@ -375,7 +378,37 @@ bool commando_state::dual_stick_active(address_space &program)
 uint8_t commando_state::aim_angle_r()
 {
 	address_space &program = m_maincpu->space(AS_PROGRAM);
-	return (m_aim_angle != 0xff && dual_stick_active(program)) ? m_aim_angle : program.read_byte(0xe102);
+	if (!dual_stick_active(program))
+		return program.read_byte(0xe102);
+
+	uint8_t const angle = m_aim_angle != 0xff ? m_aim_angle : program.read_byte(0xe102);
+	if (!machine().side_effects_disabled())
+	{
+		// The game reads this angle only after reserving a bullet slot.
+		m_shot_angle = angle;
+		m_shot_pose_until = m_screen->frame_number() + 8;
+	}
+	return angle;
+}
+
+void commando_state::player_sprite_r(address_space &program, offs_t offset, uint8_t &data)
+{
+	bool const angle_read = offset == 0xe102 && m_maincpu->pcbase() == 0x8cbe;
+	bool const idle_read = offset == 0xe113 && m_maincpu->pcbase() == 0x8cb1;
+	if ((!angle_read && !idle_read) || machine().side_effects_disabled())
+		return;
+
+	u64 const frame = m_screen->frame_number();
+	if (!m_shot_pose_until || frame > m_shot_pose_until
+		|| !dual_stick_active(program) || program.read_byte(0xe100) != 0xff)
+		return;
+
+	// Redraw even when standing still, including once to restore the idle pose.
+	// Change only the sprite routine's reads, leaving the player state alone.
+	if (idle_read)
+		data &= 0x7f;
+	else if (frame < m_shot_pose_until)
+		data = m_shot_angle;
 }
 
 uint8_t commando_state::aim_fire_r()
@@ -389,6 +422,7 @@ uint8_t commando_state::aim_fire_r()
 	{
 		m_aim_held = false;
 		m_aim_angle = 0xff;
+		m_shot_pose_until = 0;
 		return original;
 	}
 
@@ -408,7 +442,8 @@ uint8_t commando_state::aim_fire_r()
 	u64 const frame = m_screen->frame_number();
 	if (!was_held || frame >= m_aim_next_fire)
 	{
-		m_aim_next_fire = frame + 12;
+		// A burst is two rounds, with four frames between rounds.
+		m_aim_next_fire = frame + 8;
 		// Present a fresh press to the original burst scheduler.
 		m_aim_angle = angle;
 		return (original & ~7) | 1;
@@ -642,6 +677,8 @@ void commando_state::machine_start()
 		save_item(NAME(m_aim_held));
 		save_item(NAME(m_aim_next_fire));
 		save_item(NAME(m_aim_angle));
+		save_item(NAME(m_shot_pose_until));
+		save_item(NAME(m_shot_angle));
 	}
 }
 
@@ -654,6 +691,8 @@ void commando_state::machine_reset()
 	m_aim_held = false;
 	m_aim_next_fire = 0;
 	m_aim_angle = 0xff;
+	m_shot_pose_until = 0;
+	m_shot_angle = 0;
 }
 
 
@@ -1146,7 +1185,7 @@ void commando_state::init_commando()
 
 	if (m_dual_stick)
 	{
-		// Only redirect the two LD A,(nn) operands in the World program.
+		// Redirect fire and bullet angle in the World program.
 		// The Z80 reads operands from AS_PROGRAM, not the decrypted opcode map.
 		if (m_decrypted_opcodes[0x933a] != 0x3a || rom[0x933b] != 0x0c || rom[0x933c] != 0xe0
 			|| m_decrypted_opcodes[0x9391] != 0x3a || rom[0x9392] != 0x02 || rom[0x9393] != 0xe1)
@@ -1158,6 +1197,11 @@ void commando_state::init_commando()
 		address_space &program = m_maincpu->space(AS_PROGRAM);
 		program.install_read_handler(0xc005, 0xc005, read8smo_delegate(*this, FUNC(commando_state::aim_angle_r)));
 		program.install_read_handler(0xc006, 0xc006, read8smo_delegate(*this, FUNC(commando_state::aim_fire_r)));
+		program.install_read_tap(0xe102, 0xe113, "player_shot_pose",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				player_sprite_r(program, offset, data);
+			});
 		rom[0x933b] = 0x06;
 		rom[0x933c] = 0xc0;
 		rom[0x9392] = 0x05;
