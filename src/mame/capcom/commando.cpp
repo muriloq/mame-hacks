@@ -192,6 +192,15 @@ constexpr offs_t ORIGINAL_BULLET_SPRITES = 0xff48;
 constexpr offs_t ORIGINAL_GRENADE_SPRITES = ORIGINAL_BULLET_SPRITES + ORIGINAL_BULLETS * SPRITE_BYTES;
 constexpr offs_t PROJECTILE_RAM = 0xc100;
 constexpr offs_t PROJECTILE_SPRITES = 0xc400;
+constexpr int HELICOPTER_PHASES = 6;
+constexpr int HELICOPTER_SPRITES = 9;
+constexpr int HELICOPTER_BODY_SPRITES = 22;
+constexpr int AIR_PASS_FRAMES = 202;
+constexpr int AIR_DROP_FRAME = 30;
+constexpr int AIR_GRENADE_FUSE = 18;
+constexpr int AIR_BLAST_FRAMES = 16;
+constexpr int MAX_GRENADE_STOCK = 99; // Two packed BCD digits in the World ROM.
+constexpr offs_t GRENADE_STOCK = 0xeda8;
 
 class commando_state : public driver_device
 {
@@ -208,9 +217,9 @@ public:
 		m_colorram(*this, "colorram%u", 1U),
 		m_decrypted_opcodes(*this, "decrypted_opcodes"),
 		m_irqprom(*this, "irqprom"),
-		m_p1(*this, "P1"),
 		m_dual_stick(*this, "DUAL_STICK"),
-		m_aim(*this, "AIM")
+		m_aim(*this, "AIM"),
+		m_air_support(*this, "AIR_SUPPORT")
 	{ }
 
 	void init_spaceinv();
@@ -238,11 +247,10 @@ private:
 	required_shared_ptr<uint8_t> m_decrypted_opcodes;
 	required_region_ptr<uint8_t> m_irqprom;
 
-	required_ioport m_p1;
 	optional_ioport m_dual_stick;
 	optional_ioport m_aim;
+	optional_ioport m_air_support;
 	bool m_aim_held = false;
-	bool m_name_aim_held = false;
 	u64 m_aim_next_fire = 0;
 	uint8_t m_aim_angle = 0xff;
 	u64 m_shot_pose_until = 0;
@@ -251,6 +259,19 @@ private:
 	uint8_t m_extra_bullet_ram[EXTRA_BULLETS * BULLET_BYTES]{};
 	uint8_t m_extra_bullet_sprites[EXTRA_BULLETS * SPRITE_BYTES]{};
 	uint8_t m_extra_bullet_buffer[EXTRA_BULLETS * SPRITE_BYTES]{};
+
+	uint8_t m_helicopter[HELICOPTER_PHASES][HELICOPTER_SPRITES * SPRITE_BYTES]{};
+	uint8_t m_helicopter_body[HELICOPTER_BODY_SPRITES * SPRITE_BYTES]{};
+	uint16_t m_helicopter_visible[HELICOPTER_PHASES]{};
+	uint8_t m_helicopter_captured = 0;
+	bool m_air_support_held = false;
+	u64 m_air_pass_start = 0;
+	uint8_t m_air_stock_at_press = 0;
+	uint8_t m_air_grenade_count = 0;
+	uint8_t m_air_blast_index = MAX_GRENADE_STOCK;
+	int m_air_grenade_age = 0;
+	uint8_t m_air_grenade_x[MAX_GRENADE_STOCK]{};
+	uint8_t m_air_grenade_y[MAX_GRENADE_STOCK]{};
 
 	// video-related
 	tilemap_t *m_bg_tilemap = nullptr;
@@ -270,7 +291,14 @@ private:
 	bool dual_stick_active(address_space &program);
 	bool expanded_bullets_active(address_space &program);
 	void install_expanded_bullets(address_space &program);
-	uint8_t p1_r();
+	void update_air_support(address_space &program);
+	void release_air_grenades(address_space &program);
+	void detonate_air_grenades(address_space &program);
+	void air_blast_position_r(address_space &program, offs_t offset, uint8_t &data);
+	void queue_game_command(address_space &program, uint8_t command, uint8_t argument);
+	void queue_game_sound(address_space &program, uint8_t sound);
+	void capture_helicopter(address_space &program);
+	int air_pass_elapsed() const;
 	uint8_t aim_angle_r();
 	uint8_t aim_fire_r();
 	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
@@ -284,6 +312,9 @@ private:
 	IRQ_CALLBACK_MEMBER(audiocpu_acknowledge_irq);
 	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry);
+	void draw_air_support(bitmap_ind16 &bitmap, const rectangle &cliprect, int elapsed);
+	void draw_air_grenades(bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void draw_helicopter_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry, int base_x);
 
 	void main_map(address_map &map) ATTR_COLD;
 	void decrypted_opcodes_map(address_map &map) ATTR_COLD;
@@ -361,10 +392,27 @@ void commando_state::video_start()
 void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
 	const uint8_t *const spriteram = m_spriteram->buffer();
+	int const air_elapsed = air_pass_elapsed();
+	int const helicopter_x = -56 + 2 * air_elapsed;
+	static constexpr uint8_t palm_frames[] = { 0x02, 0x10, 0x12, 0x10 };
 
 	for (int offs = m_spriteram->bytes() - SPRITE_BYTES; offs >= 0; offs -= SPRITE_BYTES)
 	{
-		draw_sprite(bitmap, cliprect, spriteram + offs);
+		const uint8_t *const entry = spriteram + offs;
+		// In gameplay the tree sprites are packed from $fe30 onward. Apply the
+		// opening's four palm poses to the crowns under the passing helicopter.
+		int const x = entry[3] - (BIT(entry[1], 0) ? 256 : 0);
+		if (air_elapsed >= 0 && offs >= 0x30 && offs < 0xc0 && entry[2]
+			&& (entry[1] & 0xf0) == 0xb0 && (entry[0] & 0xf6) == 0x02 && std::abs(x - helicopter_x) < 80)
+		{
+			uint8_t palm[SPRITE_BYTES] = { entry[0], entry[1], entry[2], entry[3] };
+			palm[0] += palm_frames[(air_elapsed / 4) & 3] - 0x02;
+			draw_sprite(bitmap, cliprect, palm);
+		}
+		else
+		{
+			draw_sprite(bitmap, cliprect, entry);
+		}
 		// Insert the extra bullets between the original bullets and grenades.
 		if (m_dual_stick && offs == ORIGINAL_GRENADE_SPRITES - 0xfe00)
 		{
@@ -375,6 +423,127 @@ void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprec
 					draw_sprite(bitmap, cliprect, entry);
 			}
 		}
+	}
+	if (air_elapsed >= 0)
+	{
+		draw_air_grenades(bitmap, cliprect);
+		draw_air_support(bitmap, cliprect, air_elapsed);
+	}
+}
+
+void commando_state::draw_air_support(bitmap_ind16 &bitmap, const rectangle &cliprect, int elapsed)
+{
+	int const phase = elapsed % HELICOPTER_PHASES;
+	// Native X is vertical on screen after the game's ROT270 orientation.
+	int const x = -56 + 2 * elapsed;
+	for (int i = HELICOPTER_BODY_SPRITES - 1; i >= 0; --i)
+		draw_helicopter_sprite(bitmap, cliprect, m_helicopter_body + i * SPRITE_BYTES, x);
+	for (int i = HELICOPTER_SPRITES - 1; i >= 0; --i)
+		if (BIT(m_helicopter_visible[phase], i))
+			draw_helicopter_sprite(bitmap, cliprect, m_helicopter[phase] + i * SPRITE_BYTES, x);
+}
+
+void commando_state::draw_air_grenades(bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	if (!m_air_grenade_count)
+		return;
+
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	if (m_air_grenade_age < AIR_GRENADE_FUSE)
+	{
+		uint8_t const code = program.read_byte(0x915c + ((AIR_GRENADE_FUSE - m_air_grenade_age) >> 3));
+		int const height = (AIR_GRENADE_FUSE - m_air_grenade_age) * 2;
+		for (int i = 0; i < m_air_grenade_count; ++i)
+		{
+			int const x = m_air_grenade_x[i] + height;
+			if (x <= 255)
+			{
+				uint8_t const sprite[] = { code, 0x10, m_air_grenade_y[i], uint8_t(x) };
+				draw_sprite(bitmap, cliprect, sprite);
+			}
+		}
+		return;
+	}
+
+	int const remaining = AIR_GRENADE_FUSE + AIR_BLAST_FRAMES - m_air_grenade_age;
+	uint8_t const code = program.read_byte(0x92c3 + ((remaining >> 2) & 3));
+	for (int i = 0; i < m_air_grenade_count; ++i)
+	{
+		for (int tile = 0; tile < 4; ++tile)
+		{
+			int const x = m_air_grenade_x[i] + (BIT(tile, 1) ? -8 : 8);
+			uint8_t const y = m_air_grenade_y[i] + (BIT(tile, 0) ? 8 : -8);
+			uint8_t const sprite[] = { uint8_t(code + (tile & 1) + (tile & 2) * 4),
+				uint8_t(0x70 | (x < 0)), y, uint8_t(x) };
+			draw_sprite(bitmap, cliprect, sprite);
+		}
+	}
+}
+
+void commando_state::draw_helicopter_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry, int base_x)
+{
+	int const x = base_x + int8_t(entry[3]);
+	if (x < -15 || x > 255)
+		return;
+	uint8_t sprite[SPRITE_BYTES] = {
+		entry[0], uint8_t((entry[1] & ~1) | (x < 0)), uint8_t(128 + int8_t(entry[2])), uint8_t(x)
+	};
+	draw_sprite(bitmap, cliprect, sprite);
+}
+
+int commando_state::air_pass_elapsed() const
+{
+	u64 const frame = m_screen->frame_number();
+	return m_air_pass_start && frame >= m_air_pass_start && frame - m_air_pass_start < AIR_PASS_FRAMES
+		? int(frame - m_air_pass_start) : -1;
+}
+
+void commando_state::capture_helicopter(address_space &program)
+{
+	if (m_helicopter_captured == (1U << HELICOPTER_PHASES) - 1
+		|| program.read_byte(0xe000) != 3 || program.read_byte(0xe001) != 3
+		|| !program.read_byte(0xe160) || program.read_byte(0xe173))
+		return;
+
+	uint8_t const phase = program.read_byte(0xe177);
+	if (phase >= HELICOPTER_PHASES || BIT(m_helicopter_captured, phase))
+		return;
+
+	// The opening builds the body at $fe4c and the moving blades at $fe18.
+	// Keep both as sprite records relative to the helicopter's origin.
+	const uint8_t *const opening = m_spriteram->buffer() + 0x18;
+	uint8_t const y = program.read_byte(0xe163);
+	uint8_t const x = program.read_byte(0xe165);
+	auto save_sprite = [x, y](const uint8_t *entry, uint8_t *saved)
+	{
+		saved[0] = entry[0];
+		saved[1] = entry[1];
+		saved[2] = entry[2] - y;
+		saved[3] = entry[3] - x;
+	};
+	uint16_t visible = 0;
+	int count = 0;
+	for (int i = 0; i < HELICOPTER_SPRITES; ++i)
+	{
+		const uint8_t *const entry = opening + i * SPRITE_BYTES;
+		if (!entry[2])
+			continue;
+		save_sprite(entry, m_helicopter[phase] + i * SPRITE_BYTES);
+		visible |= 1U << i;
+		++count;
+	}
+	static constexpr int opening_sprite_counts[] = { 7, 9, 9, 7, 7, 3 };
+	if (count == opening_sprite_counts[phase])
+	{
+		const uint8_t *const body = m_spriteram->buffer() + 0x4c;
+		for (int i = 0; i < HELICOPTER_BODY_SPRITES; ++i)
+			if (!body[i * SPRITE_BYTES + 2])
+				return;
+		if (!m_helicopter_captured)
+			for (int i = 0; i < HELICOPTER_BODY_SPRITES; ++i)
+				save_sprite(body + i * SPRITE_BYTES, m_helicopter_body + i * SPRITE_BYTES);
+		m_helicopter_visible[phase] = visible;
+		m_helicopter_captured |= 1U << phase;
 	}
 }
 
@@ -408,7 +577,16 @@ void commando_state::sprite_latch_w(uint8_t data)
 	if (!m_dual_stick)
 		return;
 
-	if (!expanded_bullets_active(m_maincpu->space(AS_PROGRAM)))
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	capture_helicopter(program);
+	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
+	{
+		m_air_support_held = BIT(m_air_support->read(), 0);
+		m_air_pass_start = 0;
+		m_air_stock_at_press = 0;
+		m_air_grenade_count = 0;
+	}
+	if (!expanded_bullets_active(program))
 	{
 		std::fill(std::begin(m_extra_bullet_ram), std::end(m_extra_bullet_ram), 0);
 		std::fill(std::begin(m_extra_bullet_sprites), std::end(m_extra_bullet_sprites), 0);
@@ -519,22 +697,179 @@ uint8_t commando_state::aim_angle_r()
 	return angle;
 }
 
-uint8_t commando_state::p1_r()
+void commando_state::update_air_support(address_space &program)
 {
-	uint8_t const original = m_p1->read();
-	if (!m_dual_stick || machine().side_effects_disabled())
-		return original;
+	bool const held = BIT(m_air_support->read(), 0);
+	bool const pressed = held && !m_air_support_held;
+	m_air_support_held = held;
+	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
+		return;
 
-	address_space &program = m_maincpu->space(AS_PROGRAM);
-	uint8_t const angle = program.read_byte(0x8b30 + (m_aim->read() & 0x0f));
-	bool const pressed = !m_name_aim_held && angle != 0xff;
-	m_name_aim_held = angle != 0xff;
+	int const elapsed = air_pass_elapsed();
+	if (elapsed < 0)
+	{
+		uint8_t const stock = program.read_byte(GRENADE_STOCK);
+		if (pressed && stock && program.read_byte(0xe100) == 0xff
+			&& m_helicopter_captured == (1U << HELICOPTER_PHASES) - 1)
+		{
+			m_air_pass_start = m_screen->frame_number();
+			m_air_stock_at_press = stock;
+		}
+		return;
+	}
 
-	// Initial entry uses the original shoot button to select a letter. Give
-	// the right stick the same single press, without changing letter movement.
-	if (pressed && dual_stick_active(program) && program.read_byte(0xe001) == 9)
-		return original & ~0x10;
-	return original;
+	if (elapsed >= AIR_DROP_FRAME && m_air_stock_at_press)
+	{
+		if (program.read_byte(0xe100) == 0xff)
+			release_air_grenades(program);
+		m_air_stock_at_press = 0;
+		return;
+	}
+
+	if (!m_air_grenade_count)
+		return;
+
+	++m_air_grenade_age;
+	if (m_air_grenade_age < AIR_GRENADE_FUSE + AIR_BLAST_FRAMES && program.read_byte(0xe062))
+	{
+		// Keep the landing positions tied to the map as the screen scrolls.
+		for (int i = 0; i < m_air_grenade_count; ++i)
+			--m_air_grenade_x[i];
+	}
+	if (m_air_grenade_age == AIR_GRENADE_FUSE)
+		detonate_air_grenades(program);
+	if (m_air_grenade_age == AIR_GRENADE_FUSE + AIR_BLAST_FRAMES)
+		m_air_grenade_count = 0;
+}
+
+void commando_state::release_air_grenades(address_space &program)
+{
+	uint8_t const stock = program.read_byte(GRENADE_STOCK);
+	uint8_t const used = std::min(stock, m_air_stock_at_press);
+	m_air_grenade_count = std::min<int>(MAX_GRENADE_STOCK, 10 * (used >> 4) + (used & 0x0f));
+	if (!m_air_grenade_count)
+		return;
+
+	int const remaining = 10 * (stock >> 4) + (stock & 0x0f) - m_air_grenade_count;
+	program.write_byte(GRENADE_STOCK, (remaining / 10 << 4) | (remaining % 10));
+	queue_game_command(program, 0x0b, 0); // Refresh the original grenade HUD.
+	queue_game_sound(program, 0x06);
+	m_air_grenade_age = 0;
+
+	uint8_t const player_x = program.read_byte(0xe105);
+	uint8_t const player_y = program.read_byte(0xe103);
+	for (int i = 0; i < m_air_grenade_count; ++i)
+	{
+		uint8_t x = 24 + machine().rand() % 192;
+		uint8_t const y = 32 + machine().rand() % 176;
+		if (std::abs(int(y) - int(player_y)) < 40 && std::abs(int(x) - int(player_x)) < 40)
+			x += x < 120 ? 96 : -96;
+		m_air_grenade_x[i] = x;
+		m_air_grenade_y[i] = y;
+	}
+}
+
+void commando_state::detonate_air_grenades(address_space &program)
+{
+	// The manual grenade has one object and one blast position. Test each
+	// target against the whole salvo with the original $91a1/$91cf hitboxes.
+	auto const in_blast = [this](uint8_t x, uint8_t y, int x_before, int x_size, int y_before, int y_size)
+	{
+		for (int i = 0; i < m_air_grenade_count; ++i)
+			if (uint8_t(x - m_air_grenade_x[i] + x_before) < x_size
+				&& uint8_t(y - m_air_grenade_y[i] + y_before) < y_size)
+				return true;
+		return false;
+	};
+
+	int hits = 0;
+	for (offs_t soldier = 0xe600; soldier < 0xe700; soldier += 0x20)
+		if (program.read_byte(soldier) == 0xff
+			&& in_blast(program.read_byte(soldier + 5), program.read_byte(soldier + 3), 0x28, 0x40, 0x18, 0x31))
+		{
+			program.write_byte(soldier, 0x3f);
+			++hits;
+		}
+	for (offs_t object = 0xe800; object < 0xe8c0; object += 0x10)
+		if (program.read_byte(object) == 0xff && !program.read_byte(object + 6)
+			&& in_blast(program.read_byte(object + 5), program.read_byte(object + 3), 0x13, 0x19, 0x0e, 0x0f))
+		{
+			program.write_byte(object, 0x3f);
+			++hits;
+		}
+	if (program.read_byte(0xe100) == 0xff
+		&& in_blast(program.read_byte(0xe105), program.read_byte(0xe103), 0x10, 0x21, 0x10, 0x21))
+		program.write_byte(0xe100, 0x3f);
+
+	// Each target scores once, even if it was covered by several explosions.
+	for (; hits > 0; hits -= 8)
+		queue_game_command(program, 0x05, program.read_byte(0x92bb + std::min(hits, 8) - 1));
+	queue_game_sound(program, 0x07);
+}
+
+void commando_state::air_blast_position_r(address_space &program, offs_t offset, uint8_t &data)
+{
+	if (!m_air_grenade_count || m_air_grenade_age != AIR_GRENADE_FUSE
+		|| machine().side_effects_disabled() || !dual_stick_active(program))
+		return;
+
+	// Special targets use a shared explosion flag and call $1ae1 with their
+	// own hitbox in HL/DE. Present a matching blast to that original routine.
+	if (offset == 0xe09c)
+	{
+		if (!data && m_maincpu->pcbase() != 0x1ae1)
+			data = 1;
+	}
+	else if (offset == 0xe09d && m_maincpu->pcbase() == 0x1ae1)
+	{
+		uint16_t const target = m_maincpu->state_int(Z80_IX);
+		uint16_t const y_range = m_maincpu->state_int(Z80_HL);
+		uint16_t const x_range = m_maincpu->state_int(Z80_DE);
+		uint8_t const y = program.read_byte(target + 3);
+		uint8_t const x = program.read_byte(target + 5);
+		m_air_blast_index = MAX_GRENADE_STOCK;
+		for (int i = 0; i < m_air_grenade_count; ++i)
+		{
+			if (uint8_t(m_air_grenade_y[i] - y + (y_range >> 8)) < (y_range & 0xff)
+				&& uint8_t(m_air_grenade_x[i] - x + (x_range >> 8)) < (x_range & 0xff))
+			{
+				m_air_blast_index = i;
+				data = m_air_grenade_y[i];
+				return;
+			}
+		}
+		// With no matching air blast, either test the manual grenade or fail
+		// the native comparison by returning exactly the upper bound.
+		if (!program.read_byte(0xe09c))
+			data = y + (y_range & 0xff) - (y_range >> 8);
+	}
+	else if (offset == 0xe09e && m_maincpu->pcbase() == 0x1aea && m_air_blast_index < m_air_grenade_count)
+	{
+		data = m_air_grenade_x[m_air_blast_index];
+	}
+}
+
+void commando_state::queue_game_command(address_space &program, uint8_t command, uint8_t argument)
+{
+	// The original RST $38 command queue for the HUD and score.
+	uint16_t const slot = program.read_word(0xed80);
+	if (program.read_byte(slot) == 0xff)
+	{
+		program.write_byte(slot, command);
+		program.write_byte(slot + 1, argument);
+		program.write_word(0xed80, 0xed00 | ((slot + 2) & 0x3f));
+	}
+}
+
+void commando_state::queue_game_sound(address_space &program, uint8_t sound)
+{
+	// Use the same buffered sound path as the manual grenade.
+	uint16_t const slot = program.read_word(0xed86);
+	if (program.read_byte(slot) == 0xff)
+	{
+		program.write_byte(slot, sound);
+		program.write_word(0xed86, 0xed40 | ((slot + 1) & 0x1f));
+	}
 }
 
 void commando_state::player_sprite_r(address_space &program, offs_t offset, uint8_t &data)
@@ -564,7 +899,7 @@ uint8_t commando_state::aim_fire_r()
 	if (machine().side_effects_disabled())
 		return original;
 
-	if (!dual_stick_active(program))
+	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
 	{
 		m_aim_held = false;
 		m_aim_angle = 0xff;
@@ -642,7 +977,7 @@ void commando_state::main_map(address_map &map)
 {
 	map(0x0000, 0xbfff).rom();
 	map(0xc000, 0xc000).portr("SYSTEM");
-	map(0xc001, 0xc001).r(FUNC(commando_state::p1_r));
+	map(0xc001, 0xc001).portr("P1");
 	map(0xc002, 0xc002).portr("P2");
 	map(0xc003, 0xc003).portr("DSW1");
 	map(0xc004, 0xc004).portr("DSW2");
@@ -763,6 +1098,9 @@ static INPUT_PORTS_START( commando_world )
 	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_8WAY PORT_NAME("P1 Aim Left")
 	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_8WAY PORT_NAME("P1 Aim Down")
 	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_8WAY PORT_NAME("P1 Aim Up")
+
+	PORT_START("AIR_SUPPORT")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("P1 Air Support")
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( commandou )
@@ -862,7 +1200,6 @@ void commando_state::machine_start()
 	if (m_dual_stick)
 	{
 		save_item(NAME(m_aim_held));
-		save_item(NAME(m_name_aim_held));
 		save_item(NAME(m_aim_next_fire));
 		save_item(NAME(m_aim_angle));
 		save_item(NAME(m_shot_pose_until));
@@ -870,6 +1207,18 @@ void commando_state::machine_start()
 		save_item(NAME(m_extra_bullet_ram));
 		save_item(NAME(m_extra_bullet_sprites));
 		save_item(NAME(m_extra_bullet_buffer));
+		save_item(NAME(m_helicopter));
+		save_item(NAME(m_helicopter_body));
+		save_item(NAME(m_helicopter_visible));
+		save_item(NAME(m_helicopter_captured));
+		save_item(NAME(m_air_support_held));
+		save_item(NAME(m_air_pass_start));
+		save_item(NAME(m_air_stock_at_press));
+		save_item(NAME(m_air_grenade_count));
+		save_item(NAME(m_air_blast_index));
+		save_item(NAME(m_air_grenade_age));
+		save_item(NAME(m_air_grenade_x));
+		save_item(NAME(m_air_grenade_y));
 	}
 }
 
@@ -880,11 +1229,16 @@ void commando_state::machine_reset()
 	m_scroll_y[0] = 0;
 	m_scroll_y[1] = 0;
 	m_aim_held = false;
-	m_name_aim_held = false;
 	m_aim_next_fire = 0;
 	m_aim_angle = 0xff;
 	m_shot_pose_until = 0;
 	m_shot_angle = 0;
+	m_air_support_held = false;
+	m_air_pass_start = 0;
+	m_air_stock_at_press = 0;
+	m_air_grenade_count = 0;
+	m_air_blast_index = MAX_GRENADE_STOCK;
+	m_air_grenade_age = 0;
 	std::fill(std::begin(m_extra_bullet_ram), std::end(m_extra_bullet_ram), 0);
 	std::fill(std::begin(m_extra_bullet_sprites), std::end(m_extra_bullet_sprites), 0);
 	std::fill(std::begin(m_extra_bullet_buffer), std::end(m_extra_bullet_buffer), 0);
@@ -1407,6 +1761,19 @@ void commando_state::init_commando()
 			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
 			{
 				player_sprite_r(program, offset, data);
+			});
+		// Update the salvo once per gameplay tick when the native grenade routine
+		// loads its sprite pointer, after the enemy movement for that tick.
+		program.install_read_tap(0x9109, 0x9109, "air_grenade_update",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				if (m_maincpu->pcbase() == 0x9107 && !machine().side_effects_disabled())
+					update_air_support(program);
+			});
+		program.install_read_tap(0xe09c, 0xe09e, "air_blast_position",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				air_blast_position_r(program, offset, data);
 			});
 		rom[0x933b] = 0x06;
 		rom[0x933c] = 0xc0;
