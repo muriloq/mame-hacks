@@ -2612,6 +2612,11 @@ void system1_state::choplift(machine_config &config)
 {
 	sys2row(config);
 	mcu(config);
+
+	// Extra display area for the scrolling background. Scaling the pixel
+	// clock with the raster width preserves line, blanking and frame timing.
+	m_screen->set_raw(13'359'375, 855, 0, 684, 260, 0, 224);
+	m_screen->set_physical_aspect(16, 9);
 }
 
 void shtngmst_state::shtngmst(machine_config &config)

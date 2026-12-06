@@ -92,6 +92,8 @@
 #include "system1.h"
 #include "video/resnet.h"
 
+#include "multibyte.h"
+
 void system1_state::system1_palette(palette_device &palette) const
 {
 	/*
@@ -501,16 +503,93 @@ void system1_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect
  *
  *************************************/
 
-void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs)
+namespace {
+
+// Choplifter keeps a 32-column ring in video RAM for each parallax strip.
+// Its ROM holds the adjacent columns that the game has yet to load.
+struct choplift_strip
+{
+	const u8 *rom = nullptr;
+	int table = 0;
+	int end = 0;
+	int first_column = 0;
+	int ring_column = 0;
+	int top = 0;
+	int height = 0;
+
+	u16 tile(int column, int row) const
+	{
+		const int header = height == 1 ? 0 : 2;
+		const int columns = (end - table - header) / 2;
+		const int entry = table + header + 2 * std::clamp(column, 0, columns - 1);
+		if (height == 1)
+			return get_u16le(rom + entry);
+
+		// A multi-row strip holds a pointer to its fill tile and one pointer
+		// per column. A column starts with a row and a run of tile words.
+		const int patch = get_u16le(rom + entry) - 0x8000;
+		if (patch >= 0 && patch < 0x4000 && rom[patch] <= row)
+		{
+			int offset = patch + 1;
+			for (int r = rom[patch]; r <= row && offset + 1 < 0x4000 && rom[offset] != 0xff; ++r, offset += 2)
+				if (r == row)
+					return get_u16be(rom + offset);
+		}
+		const int fill = get_u16le(rom + table) - 0x8000;
+		return (fill >= 0 && fill + 1 < 0x4000) ? get_u16be(rom + fill) : 0;
+	}
+};
+
+} // anonymous namespace
+
+void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int xorigin)
 {
 	if (m_video_mode & 0x10)
 	{
 		bitmap.fill(0, cliprect);
 		return;
 	}
-	// first clear the sprite bitmap and draw sprites within this area
-	m_sprite_bitmap.fill(0, cliprect);
-	draw_sprites(m_sprite_bitmap, cliprect, spritexoffs);
+	// Keep sprites and their collisions in the original coordinate system.
+	rectangle spriteclip = cliprect;
+	if (xorigin)
+	{
+		spriteclip.offsetx(-xorigin);
+		spriteclip &= rectangle(0, 511, cliprect.top(), cliprect.bottom());
+	}
+	if (!spriteclip.empty())
+	{
+		m_sprite_bitmap.fill(0, spriteclip);
+		draw_sprites(m_sprite_bitmap, spriteclip, spritexoffs);
+	}
+
+	std::array<choplift_strip, 8> strips{};
+	if (xorigin && !flip_screen() && m_videoram[0x740] == 1)
+	{
+		// The stage selects a ROM bank. RAM at $ce4d holds the same column
+		// descriptors the original streamer uses at $231f.
+		const u8 *const program = m_maincpu_region->base();
+		const int stage = m_ram[0x082] & 7;
+		const int bank = (program[0x2462 + 3 * stage] >> 2) & 3;
+		const u8 *const rom = program + 0x10000 + bank * 0x4000;
+		const int count = m_ram[0xe4b];
+		const u8 *const descriptors = &m_ram[0xe4d];
+		const int first_table = get_u16le(descriptors) - 0x8000;
+		if (count > 0 && count <= int(strips.size()) && first_table >= 0 && first_table + 3 < 0x4000)
+		{
+			const int payload = get_u16le(rom + first_table + 2) - 0x8000;
+			for (int i = 0; i < count; ++i)
+			{
+				const u8 *const descriptor = descriptors + i * 16;
+				const int table = get_u16le(descriptor) - 0x8000;
+				const int end = i + 1 < count ? get_u16le(descriptor + 16) - 0x8000 : payload;
+				const int destination = get_u16le(descriptor + 2) - 0xe800;
+				const int height = descriptor[7];
+				if (table >= 0 && end <= 0x4000 && end - table >= (height == 1 ? 2 : 4)
+					&& destination >= 0 && destination < 0x800 && height > 0 && height <= 32)
+					strips[i] = { rom, table, end, get_u16le(descriptor + 4), (destination & 0x3f) / 2, destination / 64, height };
+			}
+		}
+	}
 
 	// iterate over rows
 	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
@@ -524,13 +603,57 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		// get the base of the left and right pixmaps for the effective background Y
 		const u16 *const bgbase[2] = { &bgpixmaps[(bgy >> 8) * 2 + 0]->pix(bgy & 0xff), &bgpixmaps[(bgy >> 8) * 2 + 1]->pix(bgy & 0xff) };
 
+		const int tile_y = (bgy & 0xff) / 8;
+		const choplift_strip *strip = nullptr;
+		if (xorigin)
+			for (const auto &candidate : strips)
+				if (candidate.rom && tile_y >= candidate.top && tile_y < candidate.top + candidate.height)
+				{
+					strip = &candidate;
+					break;
+				}
+
+		const int ring_x = strip ? ((256 - bgxscroll - 16 * strip->ring_column) & 0x1ff) - 256 : 0;
+		int last_column = -100;
+		const u8 *tile_pixels = nullptr;
+		int tile_color = 0;
+		auto const background_pen = [&](int x)
+		{
+			const int sample = x + ring_x;
+			const int column = (sample - (sample & 15)) / 16;
+			if (strip && (column < 0 || column >= 32))
+			{
+				if (column != last_column)
+				{
+					const u16 data = strip->tile(strip->first_column + column, tile_y - strip->top);
+					const int code = ((data >> 4) & 0x800) | (data & 0x7ff);
+					gfx_element &gfx = *m_gfxdecode->gfx(0);
+					tile_pixels = gfx.get_data(code) + (bgy & 7) * gfx.rowbytes();
+					tile_color = ((data >> 5) & 0x3f) * 8;
+					last_column = column;
+				}
+				return 0x400 | tile_color | tile_pixels[(sample & 15) / 2];
+			}
+
+			const int bgx = ((x - bgxscroll) & 0x3ff) / 2;
+			return 0x400 | (bgbase[bgx >> 8][bgx & 0xff] & 0x1ff);
+		};
+
 		// iterate over pixels
 		for (int x = cliprect.left(); x <= cliprect.right(); x++)
 		{
-			const int bgx = ((x - bgxscroll) / 2) & 0x1ff;
-			const u16 fgpix = fgbase[(x / 2) & 0xff];
+			const int native_x = x - xorigin;
+			if (xorigin && (native_x < 0 || native_x >= 512))
+			{
+				// The extra area is display-only. Read the adjoining background
+				// tiles without repeating the HUD or feeding the collision PROM.
+				dstbase[x] = background_pen(native_x);
+				continue;
+			}
+			const int bgx = ((native_x - bgxscroll) / 2) & 0x1ff;
+			const u16 fgpix = fgbase[(native_x / 2) & 0xff];
 			const u16 bgpix = bgbase[bgx >> 8][bgx & 0xff];
-			const u16 sprpix = sprbase[x];
+			const u16 sprpix = sprbase[native_x];
 
 			// using the sprite, background, and foreground pixels, look up the color behavior
 			const u8 lookup_index = (((sprpix & 0xf) == 0) << 0) |
@@ -552,6 +675,13 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 				dstbase[x] = 0x200 | (fgpix & 0x1ff);
 			else
 				dstbase[x] = 0x400 | (bgpix & 0x1ff);
+
+			// Choplifter's original overscan masks cover one tile at each edge
+			// below the HUD. Reveal the scrolling layer there in the wide view
+			// after recording the original hardware collisions.
+			if (xorigin && y >= 44 && (native_x < 16 || native_x >= 496)
+				&& m_palette->pen_color(dstbase[x]) == rgb_t::black())
+				dstbase[x] = background_pen(native_x);
 		}
 	}
 }
@@ -670,6 +800,7 @@ u32 system1_state::screen_update_system2_rowscroll(screen_device &screen, bitmap
 	}
 
 	// common update
-	video_update_common(screen, bitmap, cliprect, fgpixmap, bgpixmaps, rowscroll, yscroll, sprxoffset);
+	const int xorigin = std::max(0, (screen.visible_area().width() - 512) / 2);
+	video_update_common(screen, bitmap, cliprect, fgpixmap, bgpixmaps, rowscroll, yscroll, sprxoffset, xorigin);
 	return 0;
 }

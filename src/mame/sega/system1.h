@@ -186,7 +186,7 @@ protected:
 	void video_start_common(int pagecount);
 	inline void videoram_wait_states(cpu_device *cpu);
 	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset);
-	void video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs);
+	void video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int xorigin = 0);
 
 	// misc functions
 	TIMER_DEVICE_CALLBACK_MEMBER(soundirq_gen);
