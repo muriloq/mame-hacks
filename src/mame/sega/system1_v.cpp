@@ -216,6 +216,24 @@ void system1_state::video_start_common(int pagecount)
 
 	// allocate a temporary bitmap for sprite rendering
 	m_screen->register_screen_bitmap(m_sprite_bitmap);
+	if (m_screen->visible_area().width() > 512)
+	{
+		m_screen->register_screen_bitmap(m_choplift_exit_bitmap);
+		save_item(NAME(m_choplift_sprite_frame));
+		save_item(NAME(m_choplift_sprite_history));
+		save_item(NAME(m_choplift_playfield));
+		save_item(NAME(m_choplift_next_shot_frame));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, last));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, exit));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, x));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, exit_x));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, dx));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, exit_dx));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, entry_frames));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, exit_frames));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, active));
+		save_item(STRUCT_MEMBER(m_choplift_sprites, left_clipped));
+	}
 
 	// register for save states
 	save_item(NAME(m_video_mode));
@@ -248,6 +266,31 @@ VIDEO_START_MEMBER(system1_state,system2)
 
 void system1_state::common_videomode_w(u8 data)
 {
+	// A new record sets the screen orientation before drawing the table,
+	// without changing the blank bit.
+	if (m_choplift_playfield && m_maincpu->pcbase() == 0x8440 && m_bank1->entry() == 3)
+		m_choplift_playfield = false;
+
+	// Choplifter leaves parts of gameplay VRAM untouched when changing
+	// screens. The original program blanks before drawing each new scene.
+	if (m_screen->visible_area().width() > 512 && BIT(m_video_mode ^ data, 4))
+	{
+		switch (m_maincpu->pcbase())
+		{
+		case 0x193a: // Show the demonstration playfield.
+		case 0x19fb: // Show the player's playfield.
+			m_choplift_playfield = true;
+			break;
+		case 0x005b: // Return to the title after a real game.
+		case 0x0402: // Show the title after clearing the video.
+		case 0x00b2: // High scores after the demonstration.
+		case 0x00f1: // Start/credit screen.
+		case 0x02e7: // Title screen.
+			m_choplift_playfield = false;
+			break;
+		}
+	}
+
 	// bit 4 is screen blank
 	m_video_mode = data;
 
@@ -383,117 +426,176 @@ void system1_state::paletteram_w(offs_t offset, u8 data)
  *
  *************************************/
 
-void system1_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset)
+namespace {
+
+int sprite_x(const u8 *data)
 {
-	const u32 gfxbanks = m_spriterom.bytes() / 0x8000;
+	return get_u16le(data + 2) & 0x1ff;
+}
+
+constexpr int choplift_entry_frames = 8;
+constexpr int choplift_exit_frames = 96;
+
+} // anonymous namespace
+
+void system1_state::draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &collisionclip, const u8 *data, int slot, int xstart)
+{
 	const int flipscreen = flip_screen();
+	u16 srcaddr = get_u16le(data + 6);
+	const u16 stride = get_u16le(data + 4);
+	const u32 gfxbanks = m_spriterom.bytes() / 0x8000;
+	const u8 bank = (BIT(data[3], 7) | (BIT(data[3], 6) << 1) | (BIT(data[3], 5) << 2)) % gfxbanks;
+	const u8 *const gfx = &m_spriterom[bank * 0x8000];
+	const int top = flipscreen ? 255 - data[1] : data[0] + 1;
+	const int bottom = flipscreen ? 255 - data[0] : data[1] + 1;
 
-	// up to 32 sprites total
-	for (int spritenum = 0; spritenum < 32; spritenum++)
+	for (int y = top; y < bottom; ++y)
 	{
-		const u8 *spritedata = &m_spriteram[spritenum * 0x10];
-		u16 srcaddr = spritedata[6] + (spritedata[7] << 8);
-		const u16 stride = spritedata[4] + (spritedata[5] << 8);
-		u8 bank = ((spritedata[3] & 0x80) >> 7) | ((spritedata[3] & 0x40) >> 5) | ((spritedata[3] & 0x20) >> 3);
-		const int xstart = ((spritedata[2] | (spritedata[3] << 8)) & 0x1ff) + xoffset;
-		int bottom = spritedata[1] + 1;
-		int top = spritedata[0] + 1;
-		const u16 palettebase = spritenum * 0x10;
+		srcaddr += stride;
+		if (!cliprect.containsy(y))
+			continue;
 
-		/* writing an 0xff into the first byte of sprite RAM seems to disable all sprites;
-		   not sure if this applies to each sprite or only to the first one; see pitfall2
-		   and wmatch for examples where this is done */
-		if (spritedata[0] == 0xff)
-			return;
-
-		// clamp the bank to the size of the sprite ROMs
-		bank %= gfxbanks;
-		const u8 *gfxbankbase = &m_spriterom[bank * 0x8000];
-
-		// flip sprites vertically
-		if (flipscreen)
+		u16 *const dest = &bitmap.pix(y);
+		const int step = BIT(srcaddr, 15) ? -1 : 1;
+		for (int x = xstart, address = srcaddr; ; x += 4, address += step)
 		{
-			int temp = top;
-			top = 256 - bottom;
-			bottom = 256 - temp;
-		}
+			const u8 packed = gfx[address & 0x7fff];
+			const bool backwards = BIT(address, 15);
+			const u8 first = backwards ? packed & 15 : packed >> 4;
+			const u8 second = backwards ? packed >> 4 : packed & 15;
+			if (first == 15)
+				break;
 
-		// iterate over all rows of the sprite
-		for (int y = top; y < bottom; y++)
-		{
-			u16 *const destbase = &bitmap.pix(y);
-
-			// advance by the row counter
-			srcaddr += stride;
-
-			// skip if outside of our clipping area
-			if (!cliprect.containsy(y))
-				continue;
-
-			// iterate over X
-			int addrdelta = (srcaddr & 0x8000) ? -1 : 1;
-			for (int x = xstart, curaddr = srcaddr; ; x += 4, curaddr += addrdelta)
+			for (int i = 0; i < (second == 15 ? 2 : 4); ++i)
 			{
-				u8 color1, color2;
-
-				const u8 data = gfxbankbase[curaddr & 0x7fff];
-
-				// non-flipped case
-				if (!(curaddr & 0x8000))
+				const u8 color = i < 2 ? first : second;
+				const int px = flipscreen ? 510 - (x + i) : x + i;
+				if (color && cliprect.containsx(px))
 				{
-					color1 = data >> 4;
-					color2 = data & 0x0f;
-				}
-				else
-				{
-					color1 = data & 0x0f;
-					color2 = data >> 4;
-				}
-
-				// stop when we see color 0x0f
-				if (color1 == 0x0f)
-					break;
-
-				// draw if non-transparent
-				if (color1 != 0)
-				{
-					for (int i = 0; i < 2; i++)
-					{
-						const int effx = flipscreen ? (0x1fe - (x + i)) : (x + i);
-						if (cliprect.containsx(effx))
-						{
-							const int prevpix = destbase[effx];
-
-							if ((prevpix & 0x0f) != 0)
-								m_sprite_collide[((prevpix >> 4) & 0x1f) + 32 * spritenum] = m_sprite_collide_summary = 1;
-							destbase[effx] = color1 | palettebase;
-						}
-					}
-				}
-
-				// stop when we see color 0x0f
-				if (color2 == 0x0f)
-					break;
-
-				// draw if non-transparent
-				if (color2 != 0)
-				{
-					for (int i = 0; i < 2; i++)
-					{
-						const int effx = flipscreen ? (0x1fe - (x + 2 + i)) : (x + 2 + i);
-						if (cliprect.containsx(effx))
-						{
-							const int prevpix = destbase[effx];
-
-							if ((prevpix & 0x0f) != 0)
-								m_sprite_collide[((prevpix >> 4) & 0x1f) + 32 * spritenum] = m_sprite_collide_summary = 1;
-							destbase[effx] = color2 | palettebase;
-						}
-					}
+					const int previous = dest[px];
+					if (collisionclip.containsx(px) && (previous & 15))
+						m_sprite_collide[((previous >> 4) & 31) + 32 * slot] = m_sprite_collide_summary = 1;
+					dest[px] = (slot << 4) | color;
 				}
 			}
+
+			if (second == 15)
+				break;
 		}
 	}
+}
+
+void system1_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset, int xorigin)
+{
+	rectangle collisionclip = cliprect;
+	if (xorigin && !m_choplift_playfield)
+		collisionclip.setx(xorigin, xorigin + 511);
+	const int origin = flip_screen() ? -xorigin : xorigin;
+	for (int slot = 0; slot < 32; ++slot)
+	{
+		const u8 *const data = &m_spriteram[slot * 16];
+		if (data[0] == 0xff) // End of the hardware sprite list.
+			break;
+		// Bit 2 marks records prepared by Choplifter's widened ROM routine.
+		const int x = xorigin && m_choplift_playfield && BIT(data[3], 2)
+			? get_u16le(data + 2) & 0x3ff : sprite_x(data) + origin;
+		draw_sprite(bitmap, cliprect, collisionclip, data, slot, x + xoffset);
+	}
+}
+
+void system1_state::update_choplift_sprites(u64 frame, int xoffset, int xorigin)
+{
+	if (m_choplift_sprite_history && frame == m_choplift_sprite_frame)
+		return;
+
+	const bool previous = m_choplift_sprite_history && frame == m_choplift_sprite_frame + 1;
+	const bool scrolling = !flip_screen() && m_videoram[0x740] == 1;
+	bool end_of_list = false;
+	for (int slot = 0; slot < 32; ++slot)
+	{
+		auto &motion = m_choplift_sprites[slot];
+		const u8 *const data = &m_spriteram[slot * 16];
+		end_of_list |= data[0] == 0xff;
+		if (BIT(data[3], 2))
+		{
+			motion = choplift_sprite_motion{};
+			motion.entry_frames = choplift_entry_frames;
+			continue;
+		}
+		const bool active = !end_of_list && data[0] < 223 && data[0] < data[1];
+		const int native_x = sprite_x(data);
+		int x = native_x + xoffset;
+		const bool continuing = previous && scrolling && motion.active;
+		u16 source = get_u16le(data + 6);
+		bool left_clipped = false;
+		if (active && continuing && native_x < 4 && std::abs(x - motion.x) <= 128
+			&& (data[3] & 0xe0) == (motion.last[3] & 0xe0)
+			&& get_u16le(data + 4) == get_u16le(motion.last + 4)
+			&& std::abs(int(data[0]) - int(motion.last[0])) <= 8)
+		{
+			// The ROM clips left-moving sprites by skipping packed graphics
+			// bytes and keeping their X within the first four samples.
+			const u16 full_source = get_u16le(motion.last + 6);
+			const int skipped = (BIT(source, 15) ? full_source - source : source - full_source) & 0x7fff;
+			if (BIT(source, 15) == BIT(full_source, 15) && skipped > 0 && skipped <= 32
+				&& std::abs(x - 4 * skipped - motion.x) <= 24)
+			{
+				x -= 4 * skipped;
+				source = full_source;
+				left_clipped = true;
+			}
+		}
+
+		const bool replaced = active && std::abs(x - motion.x) > 80;
+		if (!previous || !scrolling)
+		{
+			motion = choplift_sprite_motion{};
+			motion.entry_frames = choplift_entry_frames;
+		}
+		else
+		{
+			if (continuing && (!active || replaced)
+				&& ((motion.x <= 30 && motion.dx <= 3) || (motion.x >= 490 && motion.dx >= -3)))
+			{
+				std::copy_n(motion.last, sizeof(motion.last), motion.exit);
+				motion.exit_x = motion.x + xorigin;
+				const int speed = std::max(2, std::abs(int(motion.dx)));
+				motion.exit_dx = motion.x <= 30 ? -speed : speed;
+				motion.exit_frames = choplift_exit_frames;
+			}
+			if (active && (!motion.active || replaced))
+			{
+				motion.entry_frames = (x <= 40 || x >= 480) ? 0 : choplift_entry_frames;
+				motion.dx = 0;
+			}
+			else if (active)
+			{
+				const int dx = x - motion.x;
+				if (dx)
+					motion.dx = std::abs(dx) <= 24 ? dx : 0;
+				if (motion.entry_frames < choplift_entry_frames)
+					++motion.entry_frames;
+			}
+		}
+
+		if (motion.exit_frames)
+		{
+			motion.exit_x += motion.exit_dx;
+			--motion.exit_frames;
+			if (motion.exit_x >= xorigin * 2 + 512 || motion.exit_x < -128)
+				motion.exit_frames = 0;
+		}
+		motion.active = active;
+		motion.left_clipped = left_clipped;
+		motion.x = x;
+		if (active)
+		{
+			std::copy_n(data, sizeof(motion.last), motion.last);
+			put_u16le(motion.last + 6, source);
+		}
+	}
+	m_choplift_sprite_frame = frame;
+	m_choplift_sprite_history = true;
 }
 
 
@@ -516,11 +618,21 @@ struct choplift_strip
 	int ring_column = 0;
 	int top = 0;
 	int height = 0;
+	bool repeat_sea = false;
 
 	u16 tile(int column, int row) const
 	{
 		const int header = height == 1 ? 0 : 2;
 		const int columns = (end - table - header) / 2;
+		// The carrier stage's waves repeat every eight columns, including
+		// past the ends of the course where the camera stops.
+		if (repeat_sea && columns >= 8)
+		{
+			if (column < 0)
+				column &= 7;
+			else if (column >= columns)
+				column = columns - 8 + ((column - columns) & 7);
+		}
 		const int entry = table + header + 2 * std::clamp(column, 0, columns - 1);
 		if (height == 1)
 			return get_u16le(rom + entry);
@@ -546,24 +658,38 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 {
 	if (m_video_mode & 0x10)
 	{
+		m_choplift_sprite_history = false;
 		bitmap.fill(0, cliprect);
 		return;
 	}
-	// Keep sprites and their collisions in the original coordinate system.
-	rectangle spriteclip = cliprect;
-	if (xorigin)
+	m_sprite_bitmap.fill(0, cliprect);
+	draw_sprites(m_sprite_bitmap, cliprect, spritexoffs, xorigin);
+	const bool wide_playfield = xorigin && m_choplift_playfield;
+	if (wide_playfield)
 	{
-		spriteclip.offsetx(-xorigin);
-		spriteclip &= rectangle(0, 511, cliprect.top(), cliprect.bottom());
+		update_choplift_sprites(screen.frame_number(), spritexoffs, xorigin);
+		m_choplift_exit_bitmap.fill(0, cliprect);
+		const rectangle no_collisions(0, -1, 0, -1);
+		for (int slot = 0; slot < 32; ++slot)
+		{
+			const auto &motion = m_choplift_sprites[slot];
+			if (motion.exit_frames)
+				draw_sprite(m_choplift_exit_bitmap, cliprect, no_collisions, motion.exit, slot, motion.exit_x);
+			if (motion.left_clipped)
+				draw_sprite(m_choplift_exit_bitmap, cliprect, no_collisions, motion.last, slot, motion.x + xorigin);
+		}
 	}
-	if (!spriteclip.empty())
+	else if (xorigin)
 	{
-		m_sprite_bitmap.fill(0, spriteclip);
-		draw_sprites(m_sprite_bitmap, spriteclip, spritexoffs);
+		m_choplift_sprite_history = false;
 	}
 
+	const int backdrop_x = ((2 - bgrowscroll[0]) / 2) & 0x1ff;
+	const u16 backdrop = 0x400 | (bgpixmaps[backdrop_x >> 8]->pix(bgyscroll & 0xff, backdrop_x & 0xff) & 0x1ff);
+	enum class backdrop_art { none, sunset, city };
+	backdrop_art art = backdrop_art::none;
 	std::array<choplift_strip, 8> strips{};
-	if (xorigin && !flip_screen() && m_videoram[0x740] == 1)
+	if (wide_playfield && !flip_screen() && m_videoram[0x740] == 1)
 	{
 		// The stage selects a ROM bank. RAM at $ce4d holds the same column
 		// descriptors the original streamer uses at $231f.
@@ -576,7 +702,23 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		const int first_table = get_u16le(descriptors) - 0x8000;
 		if (count > 0 && count <= int(strips.size()) && first_table >= 0 && first_table + 3 < 0x4000)
 		{
-			const int payload = get_u16le(rom + first_table + 2) - 0x8000;
+			// Either the fill tiles or the first column patch can start
+			// immediately after the final column table, depending on the stage.
+			int payload = std::min(get_u16le(rom + first_table), get_u16le(rom + first_table + 2)) - 0x8000;
+			// The forest has two column tables sharing one set of tile patches.
+			for (int i = 0; i < 8; ++i)
+			{
+				const u8 *const entry = program + 0x2460 + 3 * i;
+				const int map = get_u16le(entry) - 0x8000;
+				if (((entry[2] >> 2) & 3) == bank && map > first_table)
+					payload = std::min(payload, map);
+			}
+			const u8 flags = m_ram[0xe4c] & 0xf0;
+			if (flags == 0x40)
+				art = backdrop_art::sunset;
+			else if (flags == 0x80)
+				art = backdrop_art::city;
+
 			for (int i = 0; i < count; ++i)
 			{
 				const u8 *const descriptor = descriptors + i * 16;
@@ -586,16 +728,39 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 				const int height = descriptor[7];
 				if (table >= 0 && end <= 0x4000 && end - table >= (height == 1 ? 2 : 4)
 					&& destination >= 0 && destination < 0x800 && height > 0 && height <= 32)
-					strips[i] = { rom, table, end, get_u16le(descriptor + 4), (destination & 0x3f) / 2, destination / 64, height };
+					strips[i] = { rom, table, end, get_u16le(descriptor + 4), (destination & 0x3f) / 2, destination / 64,
+						height, art == backdrop_art::sunset && height == 1 };
 			}
 		}
 	}
+
+	const auto lookup = [this](u16 sprite, u16 fg, u16 bg)
+	{
+		const u8 index = (((sprite & 15) == 0) << 0) | (((fg & 7) == 0) << 1) | (((fg >> 9) & 3) << 2)
+			| (((bg & 7) == 0) << 4) | (((bg >> 9) & 3) << 5);
+		return m_lookup_prom[index];
+	};
+	const auto latch_collision = [this](u8 priority, u16 sprite)
+	{
+		if (!(priority & 4))
+			m_mix_collide[((priority & 8) << 2) | ((sprite >> 4) & 31)] = m_mix_collide_summary = 1;
+	};
+	auto const pen = [](u8 priority, u16 sprite, u16 fg, u16 bg)
+	{
+		switch (priority & 3)
+		{
+		case 0: return sprite & 0x1ff;
+		case 1: return 0x200 | (fg & 0x1ff);
+		default: return 0x400 | (bg & 0x1ff);
+		}
+	};
 
 	// iterate over rows
 	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
 	{
 		const u16 *const fgbase = &fgpixmap.pix(y & 0xff);
 		const u16 *const sprbase = &m_sprite_bitmap.pix(y & 0xff);
+		const u16 *const exitbase = wide_playfield ? &m_choplift_exit_bitmap.pix(y & 0xff) : nullptr;
 		u16 *const dstbase = &bitmap.pix(y);
 		const int bgy = (y + bgyscroll) & 0x1ff;
 		const int bgxscroll = bgrowscroll[y >> 3 & 0x1f];
@@ -617,7 +782,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		int last_column = -100;
 		const u8 *tile_pixels = nullptr;
 		int tile_color = 0;
-		auto const background_pen = [&](int x)
+		auto const background_pixel = [&](int x) -> u16
 		{
 			const int sample = x + ring_x;
 			const int column = (sample - (sample & 15)) / 16;
@@ -629,59 +794,100 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 					const int code = ((data >> 4) & 0x800) | (data & 0x7ff);
 					gfx_element &gfx = *m_gfxdecode->gfx(0);
 					tile_pixels = gfx.get_data(code) + (bgy & 7) * gfx.rowbytes();
-					tile_color = ((data >> 5) & 0x3f) * 8;
+					tile_color = ((data >> 5) & 0xff) * 8;
 					last_column = column;
 				}
-				return 0x400 | tile_color | tile_pixels[(sample & 15) / 2];
+				return tile_color | tile_pixels[(sample & 15) / 2];
 			}
 
 			const int bgx = ((x - bgxscroll) & 0x3ff) / 2;
-			return 0x400 | (bgbase[bgx >> 8][bgx & 0xff] & 0x1ff);
+			return bgbase[bgx >> 8][bgx & 0xff];
+		};
+
+		// These two stages put fixed scenery on the foreground page underneath
+		// the HUD. Continue only the scenery rows through the overscan and sides.
+		const int fgrow = (y & 0xff) / 8;
+		const bool extend_art = fgrow >= 6 && ((art == backdrop_art::sunset && fgrow <= 20)
+			|| (art == backdrop_art::city && fgrow <= 27));
+		auto const foreground_pixel = [&](int x) -> u16
+		{
+			if (!extend_art)
+				return 0;
+			if (art == backdrop_art::sunset)
+			{
+				// Twelve consecutive cloud tiles form one repeat. Use the
+				// underlying cloud tile on the row with fixed island silhouettes.
+				const int sample = ((x - 16) % 192 + 192) % 192;
+				const u16 data = get_u16le(&m_videoram[64 * fgrow + 2]) + sample / 16;
+				const int code = ((data >> 4) & 0x800) | (data & 0x7ff);
+				gfx_element &gfx = *m_gfxdecode->gfx(0);
+				return ((data >> 5) & 0xff) * 8 | gfx.get_data(code)[(y & 7) * gfx.rowbytes() + (sample & 15) / 2];
+			}
+			if (fgrow >= 21)
+				return fgbase[8 + (((x - 16) & 127) / 2)];
+
+			// The city is a single panorama. Reflect its edge to continue
+			// the horizon, then repeat the separate water tiles below it.
+			return fgbase[(x < 16 ? 31 - x : 991 - x) / 2];
 		};
 
 		// iterate over pixels
 		for (int x = cliprect.left(); x <= cliprect.right(); x++)
 		{
 			const int native_x = x - xorigin;
-			if (xorigin && (native_x < 0 || native_x >= 512))
+			const u16 sprpix = sprbase[x];
+			u16 visible_sprite = sprpix;
+			if (wide_playfield)
 			{
-				// The extra area is display-only. Read the adjoining background
-				// tiles without repeating the HUD or feeding the collision PROM.
-				dstbase[x] = background_pen(native_x);
+				if (!(sprpix & 15))
+					visible_sprite = exitbase[x];
+				else
+				{
+					// New arrivals don't exist in sprite RAM before the game
+					// activates them. Reveal them over the first few frames.
+					const int age = m_choplift_sprites[(sprpix >> 4) & 31].entry_frames;
+					static constexpr int reveal[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+					if (age < choplift_entry_frames && reveal[y & 3][x & 3] >= (age + 1) * 2)
+						visible_sprite = 0;
+				}
+			}
+
+			const bool overscan = wide_playfield && y >= 44 && (native_x < 16 || native_x >= 496);
+			if ((xorigin && (native_x < 0 || native_x >= 512)) || (overscan && extend_art))
+			{
+				if (!wide_playfield)
+				{
+					dstbase[x] = backdrop;
+					continue;
+				}
+				const u16 bg = background_pixel(native_x);
+				const u16 fg = foreground_pixel(native_x);
+				if (sprpix & 15)
+					latch_collision(lookup(sprpix, fg, bg), sprpix);
+				const u8 priority = lookup(visible_sprite, fg, bg);
+				dstbase[x] = extend_art ? pen(priority, visible_sprite, fg, bg)
+					: ((visible_sprite & 15) && !(priority & 3)) ? visible_sprite & 0x1ff : 0x400 | (bg & 0x1ff);
 				continue;
 			}
 			const int bgx = ((native_x - bgxscroll) / 2) & 0x1ff;
 			const u16 fgpix = fgbase[(native_x / 2) & 0xff];
 			const u16 bgpix = bgbase[bgx >> 8][bgx & 0xff];
-			const u16 sprpix = sprbase[native_x];
+			const u8 priority = lookup(sprpix, fgpix, bgpix);
 
-			// using the sprite, background, and foreground pixels, look up the color behavior
-			const u8 lookup_index = (((sprpix & 0xf) == 0) << 0) |
-					(((fgpix & 7) == 0) << 1) |
-					(((fgpix >> 9) & 3) << 2) |
-					(((bgpix & 7) == 0) << 4) |
-					(((bgpix >> 9) & 3) << 5);
-			u8 lookup_value = m_lookup_prom[lookup_index];
-
-			// compute collisions based on two of the PROM bits
-			if (!(lookup_value & 4))
-				m_mix_collide[((lookup_value & 8) << 2) | ((sprpix >> 4) & 0x1f)] = m_mix_collide_summary = 1;
-
-			// the lower 2 PROM bits select the palette and which pixels
-			lookup_value &= 3;
-			if (lookup_value == 0)
-				dstbase[x] = 0x000 | (sprpix & 0x1ff);
-			else if (lookup_value == 1)
-				dstbase[x] = 0x200 | (fgpix & 0x1ff);
+			// The original overscan masks cover a tile at each edge below the HUD.
+			if (overscan && (sprpix & 15)
+				&& m_palette->pen_color(pen(lookup(0, fgpix, bgpix), 0, fgpix, bgpix)) == rgb_t::black())
+				latch_collision(lookup(sprpix, 0, background_pixel(native_x)), sprpix);
 			else
-				dstbase[x] = 0x400 | (bgpix & 0x1ff);
+				latch_collision(priority, sprpix);
+			dstbase[x] = pen(visible_sprite == sprpix ? priority : lookup(visible_sprite, fgpix, bgpix), visible_sprite, fgpix, bgpix);
 
-			// Choplifter's original overscan masks cover one tile at each edge
-			// below the HUD. Reveal the scrolling layer there in the wide view
-			// after recording the original hardware collisions.
-			if (xorigin && y >= 44 && (native_x < 16 || native_x >= 496)
-				&& m_palette->pen_color(dstbase[x]) == rgb_t::black())
-				dstbase[x] = background_pen(native_x);
+			if (overscan && m_palette->pen_color(dstbase[x]) == rgb_t::black())
+			{
+				const u16 bg = background_pixel(native_x);
+				dstbase[x] = ((visible_sprite & 15) && !(lookup(visible_sprite, 0, bg) & 3))
+					? visible_sprite & 0x1ff : 0x400 | (bg & 0x1ff);
+			}
 		}
 	}
 }

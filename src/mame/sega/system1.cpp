@@ -5621,6 +5621,81 @@ void system1_state::init_bank0c()
 }
 
 
+void system1_state::init_choplift()
+{
+	init_bank0c();
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	// The game has separate sprite writers for actors and player projectiles.
+	// Shift only the rendered X. The actor coordinates remain in the game's
+	// coordinate system for scrolling, movement and terrain lookups.
+	static constexpr struct { offs_t shift, right_edge, sprite_x; } sprite_writers[] = {
+		{ 0x0c09, 0x0c16, 0x0c62 },
+		{ 0x4032, 0x403f, 0x4061 },
+	};
+	for (const auto &writer : sprite_writers)
+	{
+		program.install_read_tap(writer.shift, writer.right_edge, "choplift_sprite_window",
+			[this, writer](offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (!m_choplift_playfield || flip_screen() || machine().side_effects_disabled())
+					return;
+				const int width = m_screen->visible_area().width();
+				if (offset == writer.shift && m_maincpu->pcbase() == writer.shift - 2)
+					m_maincpu->set_state_int(Z80_HL, u16(m_maincpu->state_int(Z80_HL) + (width - 512) / 2));
+				else if (offset == writer.right_edge && m_maincpu->pcbase() == writer.right_edge - 1 && m_maincpu->state_int(Z80_HL) < width)
+					data = 3; // Permit the tenth X bit for the extra horizontal samples.
+			});
+		program.install_read_tap(writer.sprite_x, writer.sprite_x, "choplift_wide_sprite_flag",
+			[this, writer](offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (m_choplift_playfield && !flip_screen() && m_maincpu->pcbase() == writer.sprite_x - 1 && !machine().side_effects_disabled())
+					m_maincpu->set_state_int(Z80_HL, m_maincpu->state_int(Z80_HL) | 0x0400);
+			});
+	}
+
+	// Skip the held-button branch for a side-on repeat. The ROM still checks
+	// the player's state, altitude, input and available projectile slots.
+	program.install_read_tap(0x2f36, 0x2f36, "choplift_fire_repeat",
+		[this](offs_t offset, u8 &data, u8 mem_mask)
+		{
+			if (m_maincpu->pcbase() == 0x2f35 && !machine().side_effects_disabled()
+				&& BIT(m_ram[0x010], 2) && BIT(m_ram[0x050], 2) && !BIT(m_ram[0x32a], 0)
+				&& m_screen->frame_number() >= m_choplift_next_shot_frame)
+				data = 0;
+		});
+	program.install_read_tap(0x2f51, 0x2f51, "choplift_fire_accepted",
+		[this](offs_t offset, u8 &data, u8 mem_mask)
+		{
+			if (m_maincpu->pcbase() == 0x2f4f && !machine().side_effects_disabled())
+				m_choplift_next_shot_frame = m_screen->frame_number() + 8;
+		});
+
+	// Keep the game's original object handlers, including their animations,
+	// gunfire and palette updates. Expand their camera-relative limits.
+	static constexpr struct { offs_t operand; u16 limit; int direction; } limits[] = {
+		{ 0x1169, 0x0020, 1 }, { 0x117a, 0x0220, 1 }, // Ground enemy allocation.
+		{ 0x4126, 0x0040, 1 }, { 0x4140, 0x0240, 1 }, // Buildings.
+		{ 0x5e5c, 0x0028, 1 }, { 0x5e76, 0x0218, 1 }, // Ground enemy release.
+		{ 0x6334, 0xfff0, -1 }, { 0x6356, 0x0210, 1 }, // Aircraft entry.
+		{ 0x6498, 0xfff0, -1 }, { 0x64b2, 0x0210, 1 },
+		{ 0x65a6, 0xfff0, -1 }, { 0x65c0, 0x0210, 1 },
+		{ 0x665f, 0xfff0, -1 }, { 0x6675, 0x0210, 1 },
+		{ 0x677c, 0xfff0, -1 }, { 0x679e, 0x0210, 1 },
+		{ 0x6850, 0xfff0, -1 }, { 0x686b, 0x0210, 1 },
+	};
+	for (const auto &limit : limits)
+		program.install_read_tap(limit.operand, limit.operand + 1, "choplift_actor_limits",
+			[this, limit](offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (m_choplift_playfield && !flip_screen() && m_maincpu->pcbase() == limit.operand - 1 && !machine().side_effects_disabled())
+				{
+					const int margin = (m_screen->visible_area().width() - 512) / 2;
+					data = u16(limit.limit + limit.direction * margin) >> (8 * (offset - limit.operand));
+				}
+			});
+}
+
+
 void system1_state::init_myherok()
 {
 	// extra layer of encryption applied BEFORE the usual CPU decryption
@@ -5831,7 +5906,7 @@ GAME( 1986, gardia,     0,        gardia,    gardia,    system1_state, init_bank
 GAME( 1986, brain,      0,        sys1pio,   brain,     system1_state, init_bank44,    ROT0,   "Coreland / Sega", "Brain", MACHINE_SUPPORTS_SAVE )
 
 // System 2
-GAME( 1985, choplift,   0,        choplift,  choplift,  system1_state, init_bank0c,    ROT0,   "Sega", "Choplifter (8751 315-5151)", MACHINE_SUPPORTS_SAVE )
+GAME( 1985, choplift,   0,        choplift,  choplift,  system1_state, init_choplift,   ROT0,   "Sega", "Choplifter (8751 315-5151)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, chopliftu,  choplift, sys2row,   choplift,  system1_state, init_bank0c,    ROT0,   "Sega", "Choplifter (unprotected)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, chopliftbl, choplift, sys2row,   choplift,  system1_state, init_bank0c,    ROT0,   "bootleg", "Choplifter (bootleg)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, shtngmst,   0,        shtngmst,  shtngmst,  shtngmst_state,init_bank0c,    ROT0,   "Sega", "Shooting Master (8751 315-5159a)", MACHINE_SUPPORTS_SAVE )

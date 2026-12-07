@@ -101,6 +101,7 @@ public:
 	void ufosensib(machine_config &config);
 
 	void init_bank0c();
+	void init_choplift();
 	void init_bank44();
 
 	void init_nobb();
@@ -115,7 +116,7 @@ public:
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD { }
+	virtual void machine_reset() override ATTR_COLD { m_choplift_playfield = false; m_choplift_next_shot_frame = 0; }
 	virtual void video_start() override ATTR_COLD;
 
 	// video related
@@ -126,6 +127,25 @@ protected:
 	std::unique_ptr<u8[]> m_sprite_collide;
 	u8 m_sprite_collide_summary = 0;
 	bitmap_ind16 m_sprite_bitmap;
+	bitmap_ind16 m_choplift_exit_bitmap;
+	struct choplift_sprite_motion
+	{
+		u8 last[8]{};
+		u8 exit[8]{};
+		s16 x = 0;
+		s16 exit_x = 0;
+		s8 dx = 0;
+		s8 exit_dx = 0;
+		u8 entry_frames = 0;
+		u8 exit_frames = 0;
+		bool active = false;
+		bool left_clipped = false;
+	};
+	choplift_sprite_motion m_choplift_sprites[32]{};
+	u64 m_choplift_sprite_frame = 0;
+	bool m_choplift_sprite_history = false;
+	bool m_choplift_playfield = false;
+	u64 m_choplift_next_shot_frame = 0;
 	u8 m_video_mode = 0;
 	u8 m_videoram_bank = 0;
 	tilemap_t *m_tilemap_page[8]{};
@@ -185,7 +205,9 @@ protected:
 	u32 screen_update_system2_rowscroll(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void video_start_common(int pagecount);
 	inline void videoram_wait_states(cpu_device *cpu);
-	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset);
+	void draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &collisionclip, const u8 *data, int slot, int xstart);
+	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset, int xorigin);
+	void update_choplift_sprites(u64 frame, int xoffset, int xorigin);
 	void video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int xorigin = 0);
 
 	// misc functions
