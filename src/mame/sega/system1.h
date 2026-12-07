@@ -47,6 +47,7 @@ public:
 		m_bank1(*this, "bank1"),
 		m_bank0d(*this, "bank0d"),
 		m_bank1d(*this, "bank1d"),
+		m_choplift_config(*this, "CHOPLIFT_CONFIG"),
 		m_banked_decrypted_opcodes(nullptr)
 	{ }
 
@@ -116,7 +117,7 @@ public:
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD { m_choplift_playfield = false; m_choplift_next_shot_frame = 0; }
+	virtual void machine_reset() override ATTR_COLD;
 	virtual void video_start() override ATTR_COLD;
 
 	// video related
@@ -208,6 +209,7 @@ protected:
 	void draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &collisionclip, const u8 *data, int slot, int xstart);
 	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset, int xorigin);
 	void update_choplift_sprites(u64 frame, int xoffset, int xorigin);
+	void choplift_update_view();
 	void video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int xorigin = 0);
 
 	// misc functions
@@ -244,6 +246,7 @@ protected:
 	required_memory_bank m_bank1;
 	optional_memory_bank m_bank0d;
 	optional_memory_bank m_bank1d;
+	optional_ioport m_choplift_config;
 	std::unique_ptr<u8[]> m_banked_decrypted_opcodes;
 
 	// address maps

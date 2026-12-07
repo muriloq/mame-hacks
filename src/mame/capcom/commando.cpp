@@ -180,7 +180,7 @@ namespace {
 
 constexpr uint8_t DUAL_STICK_ROUNDS = 3;
 constexpr uint8_t DUAL_STICK_SHOT_INTERVAL = 3;
-constexpr uint8_t DUAL_STICK_SHOT_LIFETIME = 23;
+constexpr uint8_t EXTENDED_SHOT_LIFETIME = 23;
 constexpr int ORIGINAL_BULLETS = 6;
 constexpr int EXTRA_BULLETS = 4;
 constexpr int BULLET_SLOTS = ORIGINAL_BULLETS + EXTRA_BULLETS;
@@ -201,6 +201,8 @@ constexpr int AIR_GRENADE_FUSE = 18;
 constexpr int AIR_BLAST_FRAMES = 16;
 constexpr int MAX_GRENADE_STOCK = 99; // Two packed BCD digits in the World ROM.
 constexpr offs_t GRENADE_STOCK = 0xeda8;
+constexpr unsigned AIR_SUPPORT_SETTING = 0;
+constexpr unsigned MORE_BULLETS_SETTING = 1;
 
 class commando_state : public driver_device
 {
@@ -218,6 +220,7 @@ public:
 		m_decrypted_opcodes(*this, "decrypted_opcodes"),
 		m_irqprom(*this, "irqprom"),
 		m_dual_stick(*this, "DUAL_STICK"),
+		m_enhancements(*this, "ENHANCEMENTS"),
 		m_aim(*this, "AIM"),
 		m_air_support(*this, "AIR_SUPPORT")
 	{ }
@@ -248,6 +251,7 @@ private:
 	required_region_ptr<uint8_t> m_irqprom;
 
 	optional_ioport m_dual_stick;
+	optional_ioport m_enhancements;
 	optional_ioport m_aim;
 	optional_ioport m_air_support;
 	bool m_aim_held = false;
@@ -288,6 +292,8 @@ private:
 	void scrolly_w(offs_t offset, uint8_t data);
 	void control_w(uint8_t data);
 	void sprite_latch_w(uint8_t data);
+	bool enhancement_enabled(unsigned shift) const;
+	bool player_one_active(address_space &program);
 	bool dual_stick_active(address_space &program);
 	bool expanded_bullets_active(address_space &program);
 	void install_expanded_bullets(address_space &program);
@@ -415,7 +421,7 @@ void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprec
 			draw_sprite(bitmap, cliprect, entry);
 		}
 		// Insert the extra bullets between the original bullets and grenades.
-		if (m_dual_stick && offs == ORIGINAL_GRENADE_SPRITES - 0xfe00)
+		if (m_has_expanded_bullets && offs == ORIGINAL_GRENADE_SPRITES - 0xfe00 && enhancement_enabled(MORE_BULLETS_SETTING))
 		{
 			for (int extra = EXTRA_BULLETS - 1; extra >= 0; --extra)
 			{
@@ -495,7 +501,7 @@ void commando_state::draw_helicopter_sprite(bitmap_ind16 &bitmap, const rectangl
 int commando_state::air_pass_elapsed() const
 {
 	u64 const frame = m_screen->frame_number();
-	return m_air_pass_start && frame >= m_air_pass_start && frame - m_air_pass_start < AIR_PASS_FRAMES
+	return m_air_pass_start && enhancement_enabled(AIR_SUPPORT_SETTING) && frame >= m_air_pass_start && frame - m_air_pass_start < AIR_PASS_FRAMES
 		? int(frame - m_air_pass_start) : -1;
 }
 
@@ -580,7 +586,7 @@ void commando_state::sprite_latch_w(uint8_t data)
 
 	address_space &program = m_maincpu->space(AS_PROGRAM);
 	capture_helicopter(program);
-	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
+	if (!enhancement_enabled(AIR_SUPPORT_SETTING) || !player_one_active(program) || program.read_byte(0xe001) != 4)
 	{
 		m_air_support_held = BIT(m_air_support->read(), 0);
 		m_air_pass_start = 0;
@@ -609,15 +615,26 @@ uint32_t commando_state::screen_update(screen_device &screen, bitmap_ind16 &bitm
 
 // Memory Maps
 
-bool commando_state::dual_stick_active(address_space &program)
+bool commando_state::enhancement_enabled(unsigned shift) const
+{
+	return m_enhancements && BIT(m_enhancements->read(), shift);
+}
+
+bool commando_state::player_one_active(address_space &program)
 {
 	// World RAM: game mode 3 is a real game, and bit 0 selects player two.
-	return m_dual_stick->read() && (program.read_byte(0xe000) == 3) && !BIT(program.read_byte(0xe019), 0);
+	return (program.read_byte(0xe000) == 3) && !BIT(program.read_byte(0xe019), 0);
+}
+
+bool commando_state::dual_stick_active(address_space &program)
+{
+	return BIT(m_dual_stick->read(), 0) && player_one_active(program);
 }
 
 bool commando_state::expanded_bullets_active(address_space &program)
 {
-	return m_has_expanded_bullets && dual_stick_active(program) && program.read_byte(0xe001) == 4;
+	return m_has_expanded_bullets && enhancement_enabled(MORE_BULLETS_SETTING)
+		&& player_one_active(program) && program.read_byte(0xe001) == 4;
 }
 
 void commando_state::install_expanded_bullets(address_space &program)
@@ -703,7 +720,7 @@ void commando_state::update_air_support(address_space &program)
 	bool const held = BIT(m_air_support->read(), 0);
 	bool const pressed = held && !m_air_support_held;
 	m_air_support_held = held;
-	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
+	if (!enhancement_enabled(AIR_SUPPORT_SETTING) || !player_one_active(program) || program.read_byte(0xe001) != 4)
 		return;
 
 	int const elapsed = air_pass_elapsed();
@@ -811,7 +828,7 @@ void commando_state::detonate_air_grenades(address_space &program)
 void commando_state::air_blast_position_r(address_space &program, offs_t offset, uint8_t &data)
 {
 	if (!m_air_grenade_count || m_air_grenade_age != AIR_GRENADE_FUSE
-		|| machine().side_effects_disabled() || !dual_stick_active(program))
+		|| machine().side_effects_disabled() || !enhancement_enabled(AIR_SUPPORT_SETTING) || !player_one_active(program))
 		return;
 
 	// Special targets use a shared explosion flag and call $1ae1 with their
@@ -947,10 +964,6 @@ void commando_state::aim_burst_operand_r(address_space &program, offs_t offset, 
 	case 0x936a:
 		if (m_maincpu->pcbase() == 0x9369 && dual_stick_active(program))
 			data = DUAL_STICK_SHOT_INTERVAL;
-		break;
-	case 0x93b8:
-		if (m_maincpu->pcbase() == 0x93b5 && dual_stick_active(program))
-			data = DUAL_STICK_SHOT_LIFETIME;
 		break;
 	}
 }
@@ -1116,6 +1129,14 @@ static INPUT_PORTS_START( commando_world )
 	PORT_CONFNAME( 0x01, 0x00, "Dual Stick (P1)" )
 	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
 	PORT_CONFSETTING(    0x01, DEF_STR( On ) )
+
+	PORT_START("ENHANCEMENTS")
+	PORT_CONFNAME( 0x01, 0x00, "Air Support (P1)" )
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING(    0x01, DEF_STR( On ) )
+	PORT_CONFNAME( 0x02, 0x00, "More Bullets (P1)" )
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING(    0x02, DEF_STR( On ) )
 
 	PORT_START("AIM")
 	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_RIGHT ) PORT_8WAY PORT_NAME("P1 Aim Right")
@@ -1777,10 +1798,16 @@ void commando_state::init_commando()
 				if (offset == 0xe00c || offset == 0xe014)
 					initials_fire_r(program, data);
 			});
-		program.install_read_tap(0x9351, 0x93b8, "aim_burst_operands",
+		program.install_read_tap(0x9351, 0x936a, "aim_burst_operands",
 			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
 			{
 				aim_burst_operand_r(program, offset, data);
+			});
+		program.install_read_tap(0x93b8, 0x93b8, "extended_shot_lifetime",
+			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)
+			{
+				if (m_maincpu->pcbase() == 0x93b5 && !machine().side_effects_disabled() && expanded_bullets_active(program))
+					data = EXTENDED_SHOT_LIFETIME;
 			});
 		program.install_read_tap(0xe089, 0xe089, "aim_shot_queue",
 			[this, &program](offs_t offset, uint8_t &data, uint8_t mem_mask)

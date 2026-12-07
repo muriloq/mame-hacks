@@ -305,7 +305,10 @@ seem to have access to.
 #include "cpu/z80/mc8123.h"
 
 #include "sound.h"
+#include "render.h"
 #include "speaker.h"
+
+#include "choplift.lh"
 
 
 #define MASTER_CLOCK    XTAL(20'000'000)
@@ -341,6 +344,39 @@ void system1_state::machine_start()
 	save_item(NAME(m_nob_mcu_latch));
 	save_item(NAME(m_nob_mcu_status));
 	save_item(NAME(m_nobb_inport23_step));
+	if (m_choplift_config)
+		machine().save().register_postload(save_prepost_delegate(FUNC(system1_state::choplift_update_view), this));
+}
+
+void system1_state::machine_reset()
+{
+	m_choplift_playfield = false;
+	m_choplift_sprite_history = false;
+	m_choplift_next_shot_frame = 0;
+	if (m_choplift_config)
+	{
+		const bool wide = BIT(m_choplift_config->read(), 0);
+		const rectangle visible(0, wide ? 683 : 511, 0, 223);
+		if (m_screen->visible_area() != visible)
+			m_screen->configure(wide ? 855 : 640, 260, visible, m_screen->frame_period());
+		choplift_update_view();
+	}
+}
+
+void system1_state::choplift_update_view()
+{
+	const char *const desired = m_screen->visible_area().width() > 512 ? "Widescreen (16:9)" : "Original (4:3)";
+	for (render_target *target = machine().render().first_target(); target; target = target->next())
+	{
+		if (target->hidden())
+			continue;
+		for (unsigned i = 0; const char *name = target->view_name(i); ++i)
+			if (!strcmp(name, desired))
+			{
+				target->set_view(i);
+				break;
+			}
+	}
 }
 
 
@@ -1775,6 +1811,18 @@ static INPUT_PORTS_START( choplift )
 	PORT_DIPUNUSED_DIPLOC( 0x80, 0x80, "SWB:8" )
 INPUT_PORTS_END
 
+static INPUT_PORTS_START( choplift_world )
+	PORT_INCLUDE( choplift )
+
+	PORT_START("CHOPLIFT_CONFIG")
+	PORT_CONFNAME( 0x01, 0x01, "Screen Format (Reset Required)" )
+	PORT_CONFSETTING(    0x00, "Original (4:3)" )
+	PORT_CONFSETTING(    0x01, "Widescreen (16:9)" )
+	PORT_CONFNAME( 0x02, 0x02, "Side-Fire Turbo" )
+	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING(    0x02, DEF_STR( On ) )
+INPUT_PORTS_END
+
 static INPUT_PORTS_START( shtngmst )
 	PORT_INCLUDE( choplift )
 
@@ -2617,6 +2665,7 @@ void system1_state::choplift(machine_config &config)
 	// clock with the raster width preserves line, blanking and frame timing.
 	m_screen->set_raw(13'359'375, 855, 0, 684, 260, 0, 224);
 	m_screen->set_physical_aspect(16, 9);
+	config.set_default_layout(layout_choplift);
 }
 
 void shtngmst_state::shtngmst(machine_config &config)
@@ -5659,6 +5708,7 @@ void system1_state::init_choplift()
 		[this](offs_t offset, u8 &data, u8 mem_mask)
 		{
 			if (m_maincpu->pcbase() == 0x2f35 && !machine().side_effects_disabled()
+				&& BIT(m_choplift_config->read(), 1)
 				&& BIT(m_ram[0x010], 2) && BIT(m_ram[0x050], 2) && !BIT(m_ram[0x32a], 0)
 				&& m_screen->frame_number() >= m_choplift_next_shot_frame)
 				data = 0;
@@ -5906,7 +5956,7 @@ GAME( 1986, gardia,     0,        gardia,    gardia,    system1_state, init_bank
 GAME( 1986, brain,      0,        sys1pio,   brain,     system1_state, init_bank44,    ROT0,   "Coreland / Sega", "Brain", MACHINE_SUPPORTS_SAVE )
 
 // System 2
-GAME( 1985, choplift,   0,        choplift,  choplift,  system1_state, init_choplift,   ROT0,   "Sega", "Choplifter (8751 315-5151)", MACHINE_SUPPORTS_SAVE )
+GAME( 1985, choplift,   0,        choplift,  choplift_world, system1_state, init_choplift,   ROT0,   "Sega", "Choplifter (8751 315-5151)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, chopliftu,  choplift, sys2row,   choplift,  system1_state, init_bank0c,    ROT0,   "Sega", "Choplifter (unprotected)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, chopliftbl, choplift, sys2row,   choplift,  system1_state, init_bank0c,    ROT0,   "bootleg", "Choplifter (bootleg)", MACHINE_SUPPORTS_SAVE )
 GAME( 1985, shtngmst,   0,        shtngmst,  shtngmst,  shtngmst_state,init_bank0c,    ROT0,   "Sega", "Shooting Master (8751 315-5159a)", MACHINE_SUPPORTS_SAVE )
