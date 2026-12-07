@@ -306,7 +306,6 @@ seem to have access to.
 #include "cpu/z80/mc8123.h"
 
 #include "config.h"
-#include "multibyte.h"
 #include "render.h"
 #include "sound.h"
 #include "speaker.h"
@@ -5729,7 +5728,7 @@ void system1_state::init_choplift()
 					return;
 				const int width = m_screen->visible_area().width();
 				if (offset == writer.shift && m_maincpu->pcbase() == writer.shift - 2)
-					m_maincpu->set_state_int(Z80_HL, u16(m_maincpu->state_int(Z80_HL) + (width - 512) / 2));
+					m_maincpu->set_state_int(Z80_HL, u16(m_maincpu->state_int(Z80_HL) + choplift_playfield_origin((width - 512) / 2)));
 				else if (offset == writer.right_edge && m_maincpu->pcbase() == writer.right_edge - 1 && m_maincpu->state_int(Z80_HL) < width)
 					data = (width + 255) / 256; // Compare the high byte of X.
 			});
@@ -5740,45 +5739,6 @@ void system1_state::init_choplift()
 					m_maincpu->set_state_int(Z80_HL, m_maincpu->state_int(Z80_HL) | 0x0400);
 			});
 	}
-
-	// Stop the expanded camera at the start of the terrain. Limit only
-	// the camera delta: the ROM has already stored the helicopter's movement.
-	program.install_read_tap(0x2f2e, 0x2f2e, "choplift_left_camera_limit",
-		[this](offs_t offset, u8 &data, u8 mem_mask)
-		{
-			if (m_maincpu->pcbase() != 0x2f2c || !m_choplift_playfield || flip_screen() || machine().side_effects_disabled())
-				return;
-
-			const int margin = (m_screen->visible_area().width() - 512) / 2;
-			const int remaining = (get_u16le(&m_ram[0x0a6]) - margin) * 256;
-			const int delta = s16(m_maincpu->state_int(Z80_DE));
-			if (delta >= 0 || remaining >= -delta)
-				return;
-
-			// The terrain strip (speed mask 8) advances one world pixel
-			// per integer unit of the ROM's signed 8.8 camera delta.
-			for (int i = 0; i < std::min<int>(m_ram[0xe4b], 8); ++i)
-			{
-				const u8 *const strip = &m_ram[0xe4d + 16 * i];
-				if (strip[8] != 8)
-					continue;
-				const int fraction = strip[0x0b];
-				const int clipped = std::max(delta, -std::max(0, remaining + fraction));
-				m_maincpu->set_state_int(Z80_DE, u16(clipped));
-				break;
-			}
-		});
-
-	// The steering routine compares screen X as unsigned. A helicopter
-	// flying into the left margin is still left of both scroll triggers.
-	program.install_read_tap(0xc314, 0xc315, "choplift_camera_steering",
-		[this](offs_t offset, u8 &data, u8 mem_mask)
-		{
-			const offs_t pc = m_maincpu->pcbase();
-			if (pc >= 0x2e46 && pc <= 0x2efe && m_choplift_playfield && !flip_screen()
-				&& BIT(m_ram[0x315], 7) && !machine().side_effects_disabled())
-				data = 0;
-		});
 
 	// Skip the held-button branch for a side-on repeat. The ROM still checks
 	// the player's state, altitude, input and available projectile slots.
@@ -5798,6 +5758,49 @@ void system1_state::init_choplift()
 				m_choplift_next_shot_frame = m_screen->frame_number() + 8;
 		});
 
+	// Scheduled vehicles choose an edge in their initializer, independently
+	// of the map object allocator. Extend the world X by the visible margin
+	// on that side, retaining the ROM's entry padding and velocity.
+	static constexpr struct { offs_t pc, operand; int position; bool right_if_negative; } vehicle_entries[] = {
+		{ 0x462d, 0x462f, Z80_HL, true }, { 0x47b5, 0x47b7, Z80_HL, true },
+		{ 0x4acb, 0x4acd, Z80_HL, false }, // BC holds the signed spawn offset.
+		{ 0x585f, 0x5860, Z80_DE, true }, // The jeep checks its spawn point against the road limit.
+	};
+	for (const auto &entry : vehicle_entries)
+		program.install_read_tap(entry.operand, entry.operand, "choplift_vehicle_entry",
+			[this, entry](offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (!m_choplift_playfield || flip_screen() || m_maincpu->pcbase() != entry.pc
+					|| machine().side_effects_disabled())
+					return;
+
+				const int extra_width = m_screen->visible_area().width() - 512;
+				const int left = choplift_playfield_origin(extra_width / 2);
+				const bool right = bool(BIT(m_maincpu->state_int(Z80_BC), 15)) == entry.right_if_negative;
+				const int shift = right ? extra_width - left : -left;
+				m_maincpu->set_state_int(entry.position, u16(m_maincpu->state_int(entry.position) + shift));
+			});
+
+	// The extended right side can be farther from the helicopter than
+	// the ROM's release radius, even while a vehicle is entering the view.
+	for (const offs_t operand : { 0x4589, 0x4844 })
+		program.install_read_tap(operand, operand + 1, "choplift_vehicle_release",
+			[this, operand](offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (!m_choplift_playfield || flip_screen() || m_maincpu->pcbase() != operand - 1 || machine().side_effects_disabled())
+					return;
+
+				const int extra_width = m_screen->visible_area().width() - 512;
+				const int left = choplift_playfield_origin(extra_width / 2);
+				const int camera = m_ram[0x0a6] | (m_ram[0x0a7] << 8);
+				const int vehicle_x = s16(m_maincpu->state_int(Z80_DE) - camera);
+				if (vehicle_x >= -left - 0x20 && vehicle_x <= 512 + extra_width - left + 0x20)
+				{
+					const int limit = std::max<int>(0x300, m_maincpu->state_int(Z80_HL) + 1);
+					data = limit >> (8 * (offset - operand));
+				}
+			});
+
 	// Keep the game's original object handlers, including their animations,
 	// gunfire and palette updates. Expand their camera-relative limits.
 	static constexpr struct { offs_t operand; u16 limit; int direction; } limits[] = {
@@ -5805,6 +5808,7 @@ void system1_state::init_choplift()
 		{ 0x35b3, 0x0020, 1 }, { 0x35ca, 0x0220, 1 }, // Hostages on the ground.
 		{ 0x4126, 0x0040, 1 }, { 0x4140, 0x0240, 1 }, // Buildings.
 		// Keep release outside the allocation window on both sides.
+		{ 0x5654, 0x0028, 1 }, { 0x566e, 0x0228, 1 }, // Moving launchers.
 		{ 0x5e5c, 0x0028, 1 }, { 0x5e76, 0x0228, 1 }, // Ground enemy release.
 		{ 0x6334, 0xfff0, -1 }, { 0x6356, 0x0210, 1 }, // Aircraft entry.
 		{ 0x6498, 0xfff0, -1 }, { 0x64b2, 0x0210, 1 },
@@ -5819,7 +5823,10 @@ void system1_state::init_choplift()
 			{
 				if (m_choplift_playfield && !flip_screen() && m_maincpu->pcbase() == limit.operand - 1 && !machine().side_effects_disabled())
 				{
-					const int margin = (m_screen->visible_area().width() - 512) / 2;
+					const int extra_width = m_screen->visible_area().width() - 512;
+					const int left = choplift_playfield_origin(extra_width / 2);
+					// Left bounds are measured from the native left edge.
+					const int margin = s16(limit.limit) < 0x100 ? left : extra_width - left;
 					data = u16(limit.limit + limit.direction * margin) >> (8 * (offset - limit.operand));
 				}
 			});

@@ -434,7 +434,7 @@ int sprite_x(const u8 *data)
 	return get_u16le(data + 2) & 0x1ff;
 }
 
-constexpr int choplift_hud_height = 40;
+constexpr int choplift_hud_height = 44;
 constexpr int choplift_entry_frames = 8;
 constexpr int choplift_exit_frames = 96;
 
@@ -487,6 +487,15 @@ void system1_state::draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect,
 	}
 }
 
+int system1_state::choplift_playfield_origin(int centered_origin) const
+{
+	// Keep the expanded view on the map while the native camera reaches
+	// its left stop. The ROM still handles the endpoint and return trip.
+	if (m_choplift_playfield && !flip_screen() && m_videoram[0x740] == 1)
+		return std::min(centered_origin, int(get_u16le(&m_ram[0x0a6])));
+	return centered_origin;
+}
+
 void system1_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect, int xoffset, int xorigin)
 {
 	rectangle collisionclip = cliprect;
@@ -499,13 +508,13 @@ void system1_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect
 		if (data[0] == 0xff) // End of the hardware sprite list.
 			break;
 		// Bit 2 marks records prepared by Choplifter's widened ROM routine.
-		const int x = xorigin && m_choplift_playfield && BIT(data[3], 2)
+		const int x = m_choplift_playfield && BIT(data[3], 2)
 			? get_u16le(data + 2) & 0x3ff : sprite_x(data) + origin;
 		draw_sprite(bitmap, cliprect, collisionclip, data, slot, x + xoffset);
 	}
 }
 
-void system1_state::update_choplift_sprites(u64 frame, int xoffset, int xorigin)
+void system1_state::update_choplift_sprites(u64 frame, int xoffset, int xorigin, int width)
 {
 	if (m_choplift_sprite_history && frame == m_choplift_sprite_frame)
 		return;
@@ -584,7 +593,7 @@ void system1_state::update_choplift_sprites(u64 frame, int xoffset, int xorigin)
 		{
 			motion.exit_x += motion.exit_dx;
 			--motion.exit_frames;
-			if (motion.exit_x >= xorigin * 2 + 512 || motion.exit_x < -128)
+			if (motion.exit_x >= width || motion.exit_x < -128)
 				motion.exit_frames = 0;
 		}
 		motion.active = active;
@@ -659,7 +668,7 @@ struct choplift_strip
 
 } // anonymous namespace
 
-void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int xorigin)
+void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bitmap_ind16 &fgpixmap, bitmap_ind16 **bgpixmaps, const int *bgrowscroll, int bgyscroll, int spritexoffs, int hud_origin)
 {
 	if (m_video_mode & 0x10)
 	{
@@ -668,14 +677,15 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		return;
 	}
 	m_sprite_bitmap.fill(0, cliprect);
-	const bool wide_playfield = xorigin && m_choplift_playfield;
+	const bool wide_playfield = hud_origin && m_choplift_playfield;
+	const int xorigin = choplift_playfield_origin(hud_origin);
 	if (wide_playfield && cliprect.top() < choplift_hud_height)
 	{
 		// The strips beside the HUD are outside the playfield. Clip sprites
 		// there before they can populate either collision latch.
-		const rectangle hud = cliprect & rectangle(xorigin, xorigin + 511, 0, choplift_hud_height - 1);
+		const rectangle hud = cliprect & rectangle(hud_origin, hud_origin + 511, 0, choplift_hud_height - 1);
 		if (!hud.empty())
-			draw_sprites(m_sprite_bitmap, hud, spritexoffs, xorigin);
+			draw_sprites(m_sprite_bitmap, hud, spritexoffs, hud_origin);
 		const rectangle field = cliprect & rectangle(cliprect.left(), cliprect.right(), choplift_hud_height, cliprect.bottom());
 		if (!field.empty())
 			draw_sprites(m_sprite_bitmap, field, spritexoffs, xorigin);
@@ -686,7 +696,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 	}
 	if (wide_playfield)
 	{
-		update_choplift_sprites(screen.frame_number(), spritexoffs, xorigin);
+		update_choplift_sprites(screen.frame_number(), spritexoffs, xorigin, screen.visible_area().width());
 		m_choplift_exit_bitmap.fill(0, cliprect);
 		const rectangle no_collisions(0, -1, 0, -1);
 		for (int slot = 0; slot < 32; ++slot)
@@ -789,7 +799,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 
 		const int tile_y = (bgy & 0xff) / 8;
 		const choplift_strip *strip = nullptr;
-		if (xorigin)
+		if (wide_playfield)
 			for (const auto &candidate : strips)
 				if (candidate.rom && tile_y >= candidate.top && tile_y < candidate.top + candidate.height)
 				{
@@ -811,7 +821,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 				{
 					// End the first stage's clouds at the end of their table.
 					// Use the native sky fill so the last cloud doesn't stretch.
-					const bool fill_outside_map = xorigin > 86 && strip->top == 5 && strip->height == 12;
+					const bool fill_outside_map = hud_origin > 86 && strip->top == 5 && strip->height == 12;
 					const u16 data = strip->tile(strip->first_column + column, tile_y - strip->top, fill_outside_map);
 					const int code = ((data >> 4) & 0x800) | (data & 0x7ff);
 					gfx_element &gfx = *m_gfxdecode->gfx(0);
@@ -856,7 +866,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		// iterate over pixels
 		for (int x = cliprect.left(); x <= cliprect.right(); x++)
 		{
-			const int native_x = x - xorigin;
+			const int native_x = x - (y < choplift_hud_height ? hud_origin : xorigin);
 			const u16 sprpix = sprbase[x];
 			u16 visible_sprite = sprpix;
 			if (wide_playfield)
@@ -874,8 +884,11 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 				}
 			}
 
-			const bool overscan = wide_playfield && y >= 44 && (native_x < 16 || native_x >= 496);
-			if ((xorigin && (native_x < 0 || native_x >= 512)) || (overscan && extend_art))
+			// At the native left stop, preserve the masked column before
+			// the rock wall instead of drawing scenery beyond the course.
+			const bool overscan = wide_playfield && y >= choplift_hud_height
+				&& ((xorigin > 0 && native_x < 16) || native_x >= 496);
+			if ((hud_origin && (native_x < 0 || native_x >= 512)) || (overscan && extend_art))
 			{
 				if (!wide_playfield || y < choplift_hud_height)
 				{
