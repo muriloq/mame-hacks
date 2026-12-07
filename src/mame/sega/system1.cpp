@@ -1,5 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders:Jarek Parchanski, Nicola Salmoria, Mirko Buffoni
+// Modified by Murilo Saraiva de Queiroz, 2026-12-07. Added Choplifter display and gameplay options and expanded the playfield.
 /******************************************************************************
 
 Sega System 1 / System 2
@@ -304,9 +305,12 @@ seem to have access to.
 #include "machine/segacrpt_device.h"
 #include "cpu/z80/mc8123.h"
 
-#include "sound.h"
+#include "config.h"
+#include "multibyte.h"
 #include "render.h"
+#include "sound.h"
 #include "speaker.h"
+#include "xmlfile.h"
 
 #include "choplift.lh"
 
@@ -345,7 +349,38 @@ void system1_state::machine_start()
 	save_item(NAME(m_nob_mcu_status));
 	save_item(NAME(m_nobb_inport23_step));
 	if (m_choplift_config)
+	{
 		machine().save().register_postload(save_prepost_delegate(FUNC(system1_state::choplift_update_view), this));
+		// Older configs saved the screen format with a one-bit mask.
+		machine().configuration().config_register("input",
+			configuration_manager::load_delegate([this](config_type type, config_level level, util::xml::data_node const *input)
+			{
+				if (type != config_type::SYSTEM || !input)
+					return;
+
+				bool original = false;
+				for (auto const *node = input->get_child("port"); node; node = node->get_next_sibling("port"))
+				{
+					if (strcmp(node->get_attribute_string("tag", ""), ":CHOPLIFT_CONFIG")
+						|| strcmp(node->get_attribute_string("type", ""), "CONFIG"))
+						continue;
+					const int mask = node->get_attribute_int("mask", 0);
+					if (mask == 0x05)
+						return;
+					if (mask == 0x01 && node->get_attribute_int("value", 1) == 0)
+						original = true;
+				}
+				if (original)
+				{
+					auto &field = *m_choplift_config->field(0x05);
+					ioport_field::user_settings settings;
+					field.get_user_settings(settings);
+					settings.value = 0;
+					field.set_user_settings(settings);
+				}
+			}),
+			configuration_manager::save_delegate([](config_type type, util::xml::data_node *input) { }));
+	}
 }
 
 void system1_state::machine_reset()
@@ -355,17 +390,20 @@ void system1_state::machine_reset()
 	m_choplift_next_shot_frame = 0;
 	if (m_choplift_config)
 	{
-		const bool wide = BIT(m_choplift_config->read(), 0);
-		const rectangle visible(0, wide ? 683 : 511, 0, 223);
+		const ioport_value format = m_choplift_config->read() & 0x05;
+		// Keep the centre's scale and the original ratio of active to total samples.
+		const int width = format == 0x04 ? 912 : format == 0x01 ? 684 : 512;
+		const rectangle visible(0, width - 1, 0, 223);
 		if (m_screen->visible_area() != visible)
-			m_screen->configure(wide ? 855 : 640, 260, visible, m_screen->frame_period());
+			m_screen->configure(width * 5 / 4, 260, visible, m_screen->frame_period());
 		choplift_update_view();
 	}
 }
 
 void system1_state::choplift_update_view()
 {
-	const char *const desired = m_screen->visible_area().width() > 512 ? "Widescreen (16:9)" : "Original (4:3)";
+	const int width = m_screen->visible_area().width();
+	const char *const desired = width == 912 ? "Ultrawide (21:9)" : width == 684 ? "Widescreen (16:9)" : "Original (4:3)";
 	for (render_target *target = machine().render().first_target(); target; target = target->next())
 	{
 		if (target->hidden())
@@ -1815,9 +1853,10 @@ static INPUT_PORTS_START( choplift_world )
 	PORT_INCLUDE( choplift )
 
 	PORT_START("CHOPLIFT_CONFIG")
-	PORT_CONFNAME( 0x01, 0x01, "Screen Format (Reset Required)" )
+	PORT_CONFNAME( 0x05, 0x01, "Screen Format (Reset Required)" )
 	PORT_CONFSETTING(    0x00, "Original (4:3)" )
 	PORT_CONFSETTING(    0x01, "Widescreen (16:9)" )
+	PORT_CONFSETTING(    0x04, "Ultrawide (21:9)" )
 	PORT_CONFNAME( 0x02, 0x02, "Side-Fire Turbo" )
 	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
 	PORT_CONFSETTING(    0x02, DEF_STR( On ) )
@@ -5692,7 +5731,7 @@ void system1_state::init_choplift()
 				if (offset == writer.shift && m_maincpu->pcbase() == writer.shift - 2)
 					m_maincpu->set_state_int(Z80_HL, u16(m_maincpu->state_int(Z80_HL) + (width - 512) / 2));
 				else if (offset == writer.right_edge && m_maincpu->pcbase() == writer.right_edge - 1 && m_maincpu->state_int(Z80_HL) < width)
-					data = 3; // Permit the tenth X bit for the extra horizontal samples.
+					data = (width + 255) / 256; // Compare the high byte of X.
 			});
 		program.install_read_tap(writer.sprite_x, writer.sprite_x, "choplift_wide_sprite_flag",
 			[this, writer](offs_t offset, u8 &data, u8 mem_mask)
@@ -5701,6 +5740,45 @@ void system1_state::init_choplift()
 					m_maincpu->set_state_int(Z80_HL, m_maincpu->state_int(Z80_HL) | 0x0400);
 			});
 	}
+
+	// Stop the expanded camera at the start of the terrain. Limit only
+	// the camera delta: the ROM has already stored the helicopter's movement.
+	program.install_read_tap(0x2f2e, 0x2f2e, "choplift_left_camera_limit",
+		[this](offs_t offset, u8 &data, u8 mem_mask)
+		{
+			if (m_maincpu->pcbase() != 0x2f2c || !m_choplift_playfield || flip_screen() || machine().side_effects_disabled())
+				return;
+
+			const int margin = (m_screen->visible_area().width() - 512) / 2;
+			const int remaining = (get_u16le(&m_ram[0x0a6]) - margin) * 256;
+			const int delta = s16(m_maincpu->state_int(Z80_DE));
+			if (delta >= 0 || remaining >= -delta)
+				return;
+
+			// The terrain strip (speed mask 8) advances one world pixel
+			// per integer unit of the ROM's signed 8.8 camera delta.
+			for (int i = 0; i < std::min<int>(m_ram[0xe4b], 8); ++i)
+			{
+				const u8 *const strip = &m_ram[0xe4d + 16 * i];
+				if (strip[8] != 8)
+					continue;
+				const int fraction = strip[0x0b];
+				const int clipped = std::max(delta, -std::max(0, remaining + fraction));
+				m_maincpu->set_state_int(Z80_DE, u16(clipped));
+				break;
+			}
+		});
+
+	// The steering routine compares screen X as unsigned. A helicopter
+	// flying into the left margin is still left of both scroll triggers.
+	program.install_read_tap(0xc314, 0xc315, "choplift_camera_steering",
+		[this](offs_t offset, u8 &data, u8 mem_mask)
+		{
+			const offs_t pc = m_maincpu->pcbase();
+			if (pc >= 0x2e46 && pc <= 0x2efe && m_choplift_playfield && !flip_screen()
+				&& BIT(m_ram[0x315], 7) && !machine().side_effects_disabled())
+				data = 0;
+		});
 
 	// Skip the held-button branch for a side-on repeat. The ROM still checks
 	// the player's state, altitude, input and available projectile slots.
@@ -5724,8 +5802,10 @@ void system1_state::init_choplift()
 	// gunfire and palette updates. Expand their camera-relative limits.
 	static constexpr struct { offs_t operand; u16 limit; int direction; } limits[] = {
 		{ 0x1169, 0x0020, 1 }, { 0x117a, 0x0220, 1 }, // Ground enemy allocation.
+		{ 0x35b3, 0x0020, 1 }, { 0x35ca, 0x0220, 1 }, // Hostages on the ground.
 		{ 0x4126, 0x0040, 1 }, { 0x4140, 0x0240, 1 }, // Buildings.
-		{ 0x5e5c, 0x0028, 1 }, { 0x5e76, 0x0218, 1 }, // Ground enemy release.
+		// Keep release outside the allocation window on both sides.
+		{ 0x5e5c, 0x0028, 1 }, { 0x5e76, 0x0228, 1 }, // Ground enemy release.
 		{ 0x6334, 0xfff0, -1 }, { 0x6356, 0x0210, 1 }, // Aircraft entry.
 		{ 0x6498, 0xfff0, -1 }, { 0x64b2, 0x0210, 1 },
 		{ 0x65a6, 0xfff0, -1 }, { 0x65c0, 0x0210, 1 },

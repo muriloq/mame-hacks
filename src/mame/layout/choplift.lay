@@ -1,5 +1,6 @@
 <?xml version="1.0"?>
 <!-- license:CC0-1.0 -->
+<!-- Modified by Murilo Saraiva de Queiroz, 2026-12-07. Added widescreen and ultrawide views. -->
 <mamelayout version="2">
 	<view name="Widescreen (16:9)">
 		<screen index="0">
@@ -9,6 +10,12 @@
 	<view name="Original (4:3)">
 		<screen index="0">
 			<bounds left="0" top="0" right="4" bottom="3" />
+		</screen>
+	</view>
+	<view name="Ultrawide (21:9)">
+		<!-- 2560 x 1080 -->
+		<screen index="0">
+			<bounds left="0" top="0" right="64" bottom="27" />
 		</screen>
 	</view>
 </mamelayout>

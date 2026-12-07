@@ -1,5 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders:Jarek Parchanski, Nicola Salmoria, Mirko Buffoni
+// Modified by Murilo Saraiva de Queiroz, 2026-12-07. Added state for the Choplifter widescreen display and gameplay options.
 #ifndef MAME_SEGA_SYSTEM1_H
 #define MAME_SEGA_SYSTEM1_H
 

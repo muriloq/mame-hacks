@@ -1,23 +1,39 @@
 # Commando Dual Stick for MAME
 
-This custom MAME build adds optional dual-stick controls for Player 1 in **Commando (World)**, ROM set `commando`. It works with the original ROM set.
+This custom MAME build adds three independent options for Player 1 in **Commando (World)**. Use the original `commando.zip` ROM set.
 
-- **Dual-stick shooting.** Move with the left stick and aim and fire with the right stick. Holding a direction fires repeating three-round bursts. Aimed bullets travel farther, up to ten player bullets can be on screen at once, and the character briefly faces the direction of each shot.
-- **Helicopter air support.** Click the right stick to call in the helicopter from the opening sequence. It flies vertically across the screen, animates nearby palm trees, and drops the available grenade stock in one salvo. Up to 99 grenades can land at random points and explode together, killing enemies caught in the blast. You can still throw individual grenades with **LT**.
-- **High-score entry.** Leave the right stick centered and tap the fire button to confirm each letter. Wait for the shot to reach the letter before firing again.
+## Run the game
 
-## Enable and configure it
+Place `commando.zip` in the `roms` folder next to the executable. Run this command from the package folder in PowerShell.
 
-1. Launch **Commando (World)** in the custom build. On Windows, run `.\commando.exe commando`.
-2. Press **Tab**, open **Machine Configuration**, and set **Dual Stick (P1)** to **On**. It defaults to **Off**.
-3. Go to **Input Settings → Input Assignments (this system)** and set the following bindings.
+```powershell
+.\mame.exe commando
+```
 
-| MAME input | Controller binding |
+The standalone Commando build uses `.\commando.exe commando`.
+
+## Configure the enhancements
+
+Press **Tab → Machine Configuration**. All three options default to **Off** in a fresh configuration. A bundled `cfg\commando.cfg` restores the settings and bindings saved in that file.
+
+| Setting | Effect when enabled |
+| --- | --- |
+| **Dual Stick (P1)** | Move with one stick and aim and fire with the other. Holding an aim direction repeats three-round bursts. The character briefly faces the direction of each shot. |
+| **Air Support (P1)** | Call the opening helicopter with the **P1 Air Support** button. It flies vertically across the screen, animates nearby palms, and drops up to 99 grenades from the available stock in one salvo. Grenades land at random points and explode together, damaging enemies caught in the blast. |
+| **More Bullets (P1)** | Raises the limit from six to ten simultaneous player bullets and extends their range. Turning it off restores the original six-bullet limit and range. The setting applies to manual fire and Dual Stick fire. |
+
+## Bind the controls
+
+Open **Tab → Input Settings → Input Assignments (this system)**. Select an input, press **Enter**, and move the stick or press the button you want to assign.
+
+| MAME input | Example controller binding |
 | --- | --- |
 | P1 joystick directions | Left stick |
-| P1 Aim Up / Down / Left / Right | Corresponding right-stick directions |
+| P1 Aim Up / Down / Left / Right | Right stick directions |
 | P1 Button 1 | **RT** for manual fire and confirming initials |
 | P1 Button 2 | **LT** for a manual grenade |
 | P1 Air Support | **Right-stick click (R3)** |
 
-Select each input, press **Enter**, then move the stick or press the corresponding control. For **P1 Air Support**, press the right stick straight down like a button.
+Press the right stick straight down to bind **P1 Air Support**. For high-score entry, center the right stick and tap the fire button to confirm each letter. Wait for the shot to reach the letter before firing again.
+
+The same `mame.exe` also runs [Choplifter](README-choplifter.md).

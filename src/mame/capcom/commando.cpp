@@ -1,5 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders: Nicola Salmoria
+// Modified by Murilo Saraiva de Queiroz, 2026-12-07. Added optional dual-stick controls, extended fire and air support.
 /*******************************************************************************
 
 Commando (C) 1985 Capcom

@@ -1,5 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders:Jarek Parchanski, Nicola Salmoria, Mirko Buffoni
+// Modified by Murilo Saraiva de Queiroz, 2026-12-07. Added Choplifter widescreen scenery, sprites and collision handling.
 /*************************************************************************
 
     System1 / System 2
@@ -433,6 +434,7 @@ int sprite_x(const u8 *data)
 	return get_u16le(data + 2) & 0x1ff;
 }
 
+constexpr int choplift_hud_height = 40;
 constexpr int choplift_entry_frames = 8;
 constexpr int choplift_exit_frames = 96;
 
@@ -620,7 +622,7 @@ struct choplift_strip
 	int height = 0;
 	bool repeat_sea = false;
 
-	u16 tile(int column, int row) const
+	u16 tile(int column, int row, bool fill_outside_map) const
 	{
 		const int header = height == 1 ? 0 : 2;
 		const int columns = (end - table - header) / 2;
@@ -639,16 +641,19 @@ struct choplift_strip
 
 		// A multi-row strip holds a pointer to its fill tile and one pointer
 		// per column. A column starts with a row and a run of tile words.
-		const int patch = get_u16le(rom + entry) - 0x8000;
-		if (patch >= 0 && patch < 0x4000 && rom[patch] <= row)
+		if (!fill_outside_map || (column >= 0 && column < columns))
 		{
-			int offset = patch + 1;
-			for (int r = rom[patch]; r <= row && offset + 1 < 0x4000 && rom[offset] != 0xff; ++r, offset += 2)
-				if (r == row)
-					return get_u16be(rom + offset);
+			const int patch = get_u16le(rom + entry) - 0x8000;
+			if (patch >= 0 && patch < 0x4000 && rom[patch] <= row)
+			{
+				int offset = patch + 1;
+				for (int r = rom[patch]; r <= row && offset + 1 < 0x4000 && rom[offset] != 0xff; ++r, offset += 2)
+					if (r == row)
+						return get_u16be(rom + offset);
+			}
 		}
 		const int fill = get_u16le(rom + table) - 0x8000;
-		return (fill >= 0 && fill + 1 < 0x4000) ? get_u16be(rom + fill) : 0;
+		return (fill >= 0 && fill + 2 * row + 1 < 0x4000) ? get_u16be(rom + fill + 2 * row) : 0;
 	}
 };
 
@@ -663,8 +668,22 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 		return;
 	}
 	m_sprite_bitmap.fill(0, cliprect);
-	draw_sprites(m_sprite_bitmap, cliprect, spritexoffs, xorigin);
 	const bool wide_playfield = xorigin && m_choplift_playfield;
+	if (wide_playfield && cliprect.top() < choplift_hud_height)
+	{
+		// The strips beside the HUD are outside the playfield. Clip sprites
+		// there before they can populate either collision latch.
+		const rectangle hud = cliprect & rectangle(xorigin, xorigin + 511, 0, choplift_hud_height - 1);
+		if (!hud.empty())
+			draw_sprites(m_sprite_bitmap, hud, spritexoffs, xorigin);
+		const rectangle field = cliprect & rectangle(cliprect.left(), cliprect.right(), choplift_hud_height, cliprect.bottom());
+		if (!field.empty())
+			draw_sprites(m_sprite_bitmap, field, spritexoffs, xorigin);
+	}
+	else
+	{
+		draw_sprites(m_sprite_bitmap, cliprect, spritexoffs, xorigin);
+	}
 	if (wide_playfield)
 	{
 		update_choplift_sprites(screen.frame_number(), spritexoffs, xorigin);
@@ -790,7 +809,10 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 			{
 				if (column != last_column)
 				{
-					const u16 data = strip->tile(strip->first_column + column, tile_y - strip->top);
+					// End the first stage's clouds at the end of their table.
+					// Use the native sky fill so the last cloud doesn't stretch.
+					const bool fill_outside_map = xorigin > 86 && strip->top == 5 && strip->height == 12;
+					const u16 data = strip->tile(strip->first_column + column, tile_y - strip->top, fill_outside_map);
 					const int code = ((data >> 4) & 0x800) | (data & 0x7ff);
 					gfx_element &gfx = *m_gfxdecode->gfx(0);
 					tile_pixels = gfx.get_data(code) + (bgy & 7) * gfx.rowbytes();
@@ -855,7 +877,7 @@ void system1_state::video_update_common(screen_device &screen, bitmap_ind16 &bit
 			const bool overscan = wide_playfield && y >= 44 && (native_x < 16 || native_x >= 496);
 			if ((xorigin && (native_x < 0 || native_x >= 512)) || (overscan && extend_art))
 			{
-				if (!wide_playfield)
+				if (!wide_playfield || y < choplift_hud_height)
 				{
 					dstbase[x] = backdrop;
 					continue;
