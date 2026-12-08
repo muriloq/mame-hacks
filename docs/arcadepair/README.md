@@ -21,3 +21,8 @@ cp arcadepair.exe mame.exe
 Extract a Windows release before running it. The package includes the two configuration files under `cfg`, the game guides, `COPYING`, and `docs/legal`. Add your own `commando.zip` and `choplift.zip` to a `roms` directory beside `mame.exe`. For a locally built executable, the configuration files are available under `docs/arcadepair/cfg`.
 
 The [MAME license and notices](../../COPYING) apply to this build. The source archive on the GitHub Release contains the corresponding source and build files for that release.
+
+## Run in a browser
+
+See the [standalone WebAssembly build guide](web/README.md) for offline
+Commando and Choplifter pages.

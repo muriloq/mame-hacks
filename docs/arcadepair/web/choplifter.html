@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choplifter for MAME</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #151819; color: #f2f5f1; }
+  body { margin: 0; }
+  main { margin: auto; max-width: 1280px; padding: clamp(12px, 3vw, 32px); }
+  h1 { font-size: 1.75rem; margin: 0 0 1rem; }
+  form, .toolbar { display: flex; gap: 0.65rem 1.25rem; flex-wrap: wrap; align-items: end; }
+  label { display: grid; gap: 0.35rem; }
+  input, select, button { font: inherit; }
+  input[type=file] { max-width: 100%; }
+  input[type=file]::file-selector-button, select, button {
+    border: 1px solid #727b77; border-radius: 5px; padding: 0.45rem 0.65rem;
+    background: #272e2c; color: inherit;
+  }
+  button:not(:disabled) { cursor: pointer; }
+  button:disabled { opacity: 0.52; }
+  button[type=submit]:not(:disabled) { background: #a7f0bd; color: #14251a; border-color: #a7f0bd; }
+  #stage {
+    display: grid; place-items: center; background: #090b0b;
+    border: 1px solid #3b4240; margin: 0.8rem auto; overflow: hidden;
+    max-width: calc(72svh * var(--ratio));
+    --ratio: 2.3333333333;
+  }
+  canvas {
+    display: block; width: 100% !important; height: auto !important;
+    aspect-ratio: var(--ratio); outline: none;
+    image-rendering: pixelated;
+  }
+  #stage:fullscreen { margin: 0; border: 0; max-width: none; }
+  #stage:fullscreen canvas { width: min(100vw, calc(100vh * var(--ratio))) !important; }
+  .toolbar { justify-content: space-between; align-items: center; }
+  #status { min-height: 1.5em; }
+  .muted { color: #becac3; }
+  kbd { font: inherit; color: #f2f5f1; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Choplifter</h1>
+  <form id="setup">
+    <label>ROM file <input id="rom" type="file" accept=".zip,application/zip" required></label>
+    <label>Screen format
+      <select id="format">
+        <option value="4" selected>21:9 Ultrawide</option>
+        <option value="1">16:9 Widescreen</option>
+        <option value="0">4:3 Original</option>
+      </select>
+    </label>
+    <label>Side-Fire Turbo
+      <select id="turbo">
+        <option value="2" selected>On</option>
+        <option value="0">Off</option>
+      </select>
+    </label>
+    <button id="start" type="submit">Start emulator</button>
+    <button id="restart" type="button" hidden>Restart</button>
+  </form>
+  <p id="status" role="status">Choose your local choplift.zip file to play.</p>
+  <div id="stage"><canvas id="canvas" width="912" height="391" tabindex="0" aria-label="Choplifter display"></canvas></div>
+  <div class="toolbar">
+    <p class="muted"><kbd>Arrows</kbd> move · <kbd>Z</kbd> fires · <kbd>X</kbd> turns · <kbd>5</kbd> adds a credit · <kbd>1</kbd> starts · <kbd>Tab</kbd> opens the MAME menu</p>
+    <button id="fullscreen" type="button" disabled>Fullscreen</button>
+  </div>
+</main>
+<script>
+(() => {
+"use strict";
+const setup = document.querySelector("#setup");
+const rom = document.querySelector("#rom");
+const format = document.querySelector("#format");
+const turbo = document.querySelector("#turbo");
+const start = document.querySelector("#start");
+const restart = document.querySelector("#restart");
+const stage = document.querySelector("#stage");
+const canvas = document.querySelector("#canvas");
+const fullscreen = document.querySelector("#fullscreen");
+const status = document.querySelector("#status");
+const formats = {
+  0: ["Original (4:3)", 4 / 3, "800x600"],
+  1: ["Widescreen (16:9)", 16 / 9, "960x540"],
+  4: ["Ultrawide (21:9)", 21 / 9, "1120x480"]
+};
+function updateAspect() {
+  stage.style.setProperty("--ratio", formats[format.value][1]);
+}
+format.addEventListener("change", updateAspect);
+updateAspect();
+restart.addEventListener("click", () => location.reload());
+fullscreen.addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await stage.requestFullscreen();
+    canvas.focus();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+canvas.addEventListener("pointerdown", () => canvas.focus());
+canvas.addEventListener("contextmenu", event => event.preventDefault());
+function decode(base64) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
+  const bytes = atob(base64);
+  return Uint8Array.from(bytes, byte => byte.charCodeAt(0));
+}
+function configuration(screen, fire) {
+  return `<?xml version="1.0"?>
+<mameconfig version="10">
+  <system name="choplift">
+    <input>
+      <port tag=":CHOPLIFT_CONFIG" type="CONFIG" mask="5" defvalue="1" value="${screen}" />
+      <port tag=":CHOPLIFT_CONFIG" type="CONFIG" mask="2" defvalue="2" value="${fire}" />
+    </input>
+    <video><target index="0" view="${formats[screen][0]}" /></video>
+  </system>
+</mameconfig>`;
+}
+function keyboardConfig() {
+  return `<?xml version="1.0"?>
+<mameconfig version="10">
+  <system name="default">
+    <input>
+      <port type="P1_BUTTON1"><newseq type="standard">KEYCODE_Z OR JOYCODE_1_BUTTON1</newseq></port>
+      <port type="P1_BUTTON2"><newseq type="standard">KEYCODE_X OR JOYCODE_1_BUTTON2</newseq></port>
+    </input>
+  </system>
+</mameconfig>`;
+}
+setup.addEventListener("submit", async event => {
+  event.preventDefault();
+  const file = rom.files[0];
+  if (!file) return;
+  const screen = format.value;
+  const fire = turbo.value;
+  start.disabled = rom.disabled = format.disabled = turbo.disabled = true;
+  restart.hidden = false;
+  status.textContent = "Starting MAME…";
+  canvas.focus();
+  let lastError = "";
+  function fail(error) {
+    status.textContent = error || lastError || "MAME could not start.";
+    fullscreen.disabled = true;
+  }
+  try {
+    const romBytes = new Uint8Array(await file.arrayBuffer());
+    const glue = document.querySelector("#mame-js");
+    const wasm = document.querySelector("#mame-wasm");
+    const wasmStream = new Blob([decode(wasm.textContent)]).stream()
+      .pipeThrough(new DecompressionStream("gzip"));
+    const wasmBytes = await new Response(wasmStream).arrayBuffer();
+    window.Module = {
+      canvas,
+      instantiateWasm: (imports, receive) => {
+        WebAssembly.instantiate(wasmBytes, imports).then(result => receive(result.instance), fail);
+      },
+      arguments: ["choplift", "-rompath", "/roms", "-cfg_directory", "/cfg",
+        "-noreadconfig", "-video", "soft", "-sound", "sdl", "-joystick", "-skip_gameinfo",
+        "-window", "-nomaximize", "-resolution", formats[screen][2], "-view", formats[screen][0]],
+      preRun: [() => {
+        const fs = window.Module.FS;
+        fs.mkdir("/roms");
+        fs.writeFile("/roms/choplift.zip", romBytes);
+        fs.mkdir("/cfg");
+        fs.writeFile("/cfg/choplift.cfg", configuration(screen, fire));
+        fs.writeFile("/cfg/default.cfg", keyboardConfig());
+      }],
+      print: line => console.log(line),
+      printErr: line => {
+        console.error(line);
+        lastError = line;
+        if (line.includes("NOT FOUND (tried in choplift)")) {
+          fail("The ZIP is missing required ROM files. Use Restart and select the complete choplift.zip.");
+        }
+      },
+      onRuntimeInitialized: () => {
+        status.textContent = "MAME is running. Wait for the arcade boot checks.";
+        fullscreen.disabled = false;
+        canvas.focus();
+      },
+      onAbort: fail,
+      onExit: code => {
+        if (code) fail(lastError);
+        else status.textContent = "MAME stopped. Use Restart to play again.";
+        fullscreen.disabled = true;
+      }
+    };
+    const blob = URL.createObjectURL(new Blob([decode(glue.textContent)], {type: "text/javascript"}));
+    const script = document.createElement("script");
+    script.src = blob;
+    script.onload = () => URL.revokeObjectURL(blob);
+    script.onerror = () => { URL.revokeObjectURL(blob); fail("Could not load the embedded emulator."); };
+    glue.remove();
+    wasm.remove();
+    document.body.append(script);
+  } catch (error) {
+    fail(error.message);
+  }
+});
+})();
+</script>
+<script id="mame-js" type="application/octet-stream">@MAME_JS@</script>
+<script id="mame-wasm" type="application/octet-stream">@MAME_WASM@</script>
+</body>
+</html>
