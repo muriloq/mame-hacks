@@ -131,7 +131,11 @@ void m92_state::dmacontrol_w(offs_t offset, u16 data, u16 mem_mask)
 		}
 
 		// assume it can transfer 1 word per 2*pixel clock
-		m_dma_timer->adjust(m_screen->pixel_period() / 2 * clocks);
+		// The extended display is presentation-only; DMA still uses the board clock.
+		const attotime pixel_period = m_inthunt_border
+			? m_screen->frame_period() / (424 * 262)
+			: m_screen->pixel_period();
+		m_dma_timer->adjust(pixel_period / 2 * clocks);
 
 		m_dma_busy = 0;
 		m_upd71059c->ir1_w(0);
@@ -208,9 +212,12 @@ void m92_state::paletteram_w(offs_t offset, u16 data, u16 mem_mask)
 TILE_GET_INFO_MEMBER(m92_state::get_pf_tile_info)
 {
 	M92_pf_layer_info *layer = (M92_pf_layer_info *)tilemap.user_data();
-	tile_index = 2 * tile_index + layer->vram_base;
+	const unsigned layer_number = layer - m_pf_layer;
+	const offs_t source = (&tilemap == layer->tmap) ? inthunt_arena_tile(layer_number, tile_index) : tile_index;
+	const bool reflected = source != tile_index;
+	tile_index = 2 * source + layer->vram_base;
 
-	int attrib = m_vram_data[tile_index + 1];
+	int attrib = m_vram_data[tile_index + 1] ^ (reflected ? 0x0200 : 0);
 	int tile = m_vram_data[tile_index] + ((attrib & 0x8000) << 1);
 
 	tileinfo.set(0,
@@ -236,7 +243,15 @@ void m92_state::vram_w(offs_t offset, u16 data, u16 mem_mask)
 	{
 		if ((offset & 0x6000) == m_pf_layer[laynum].vram_base)
 		{
-			m_pf_layer[laynum].tmap->mark_tile_dirty((offset & 0x1fff) / 2);
+			const offs_t tile = (offset & 0x1fff) / 2;
+			m_pf_layer[laynum].tmap->mark_tile_dirty(tile);
+			const int edge = m_inthunt_arena_edge[laynum];
+			if (edge >= 0)
+			{
+				const offs_t mirror = (tile & ~63U) | ((2 * edge - 1 - tile) & 63);
+				if (inthunt_arena_tile(laynum, mirror) == tile)
+					m_pf_layer[laynum].tmap->mark_tile_dirty(mirror);
+			}
 			m_pf_layer[laynum].wide_tmap->mark_tile_dirty((offset & 0x3fff) / 2);
 		}
 		if ((offset & 0x6000) == m_pf_layer[laynum].vram_base + 0x2000)
@@ -341,6 +356,13 @@ void m92_state::video_start()
 	save_item(NAME(m_raster_irq_position));
 	save_item(NAME(m_dma_busy));
 	save_item(NAME(m_paletteram_buffer));
+	if (m_inthunt_format)
+	{
+		inthunt_install_limits();
+		save_item(NAME(m_inthunt_border));
+		save_item(NAME(m_inthunt_arena_edge));
+		machine().save().register_postload(save_prepost_delegate(FUNC(m92_state::inthunt_configure_view), this));
+	}
 }
 
 void ppan_state::video_start()
@@ -361,7 +383,7 @@ void ppan_state::video_start()
 
 /*****************************************************************************/
 
-void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water)
 {
 	/*
 	offset 0: lllccrry yyyyyyyy - layer (handled at sprite_dma), columns, rows, y
@@ -374,10 +396,14 @@ void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const 
 	const bool pri_enabled = BIT(m_videocontrol, 13);
 	const u8 cmask = pri_enabled ? 0x7f : 0xff;
 	const u16 chigh = BIT(m_videocontrol, 15) ? 0x100 : 0;
+	const int center = 80 + m_inthunt_border;
+	const bool wide_playfield = m_inthunt_border && (cliprect.left() < center || cliprect.right() > center + 319);
 
 	for (int offs = 0; offs < 0x400; )
 	{
-		int x = source[offs+3] & 0x1ff;
+		// In The Hunt writes the full signed X before the board wraps it.
+		// Retaining it distinguishes the two edges in a panorama.
+		int x = wide_playfield ? s16(source[offs+3]) : source[offs+3] & 0x1ff;
 		int y = source[offs+0] & 0x1ff;
 		int code = source[offs+1];
 		int color = (source[offs+2] & cmask) | chigh;
@@ -389,7 +415,11 @@ void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const 
 
 		offs += 4 * numcols;
 
-		x = (x - 16) & 0x1ff;
+		// The title uses sprites for the water gradient and the shoreline.
+		if (title_water && code != 0x57a0 && (code < 0x6e5f || code > 0x6e65))
+			continue;
+
+		x = wide_playfield ? x - 16 : (x - 16) & 0x1ff;
 		y = 384 - 16 - y;
 
 		if (flipx) x += 16 * (numcols - 1);
@@ -405,26 +435,28 @@ void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const 
 				{
 					m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
 							code + s_ptr, color, !flipx, !flipy,
-							464 - x, 240 - (y - row * 16),
+							464 - x + m_inthunt_border, 240 - (y - row * 16),
 							screen.priority(), pri, 0);
 
-					// wrap around x
-					m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
+					// wrap around x on the original raster
+					if (!wide_playfield)
+						m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
 							code + s_ptr, color, !flipx, !flipy,
-							464 - x + 512, 240 - (y - row * 16),
+							464 - x + 512 + m_inthunt_border, 240 - (y - row * 16),
 							screen.priority(), pri, 0);
 				}
 				else
 				{
 					m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
 							code + s_ptr, color, flipx, flipy,
-							x, y - row * 16,
+							x + m_inthunt_border, y - row * 16,
 							screen.priority(), pri, 0);
 
-					// wrap around x
-					m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
+					// wrap around x on the original raster
+					if (!wide_playfield)
+						m_gfxdecode->gfx(1)->prio_transpen(bitmap,cliprect,
 							code + s_ptr, color, flipx, flipy,
-							x - 512, y - row * 16,
+							x - 512 + m_inthunt_border, y - row * 16,
 							screen.priority(), pri, 0);
 				}
 				if (flipy) s_ptr++;
@@ -436,7 +468,7 @@ void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const 
 	}
 }
 
-void ppan_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+void ppan_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool)
 {
 	u16 *source = m_spriteram; // sprite buffer control is never triggered
 	const int amount = (source[0] & 0xff) * 4;
@@ -549,7 +581,30 @@ void m92_state::m92_update_scroll_positions()
 
 /*****************************************************************************/
 
-void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+void m92_state::inthunt_extend_stage_entry()
+{
+	// The horizontal stage entrances load their scenery from column 12.
+	// Reflect that edge into the unused columns before the submarine appears.
+	// Put both the graphic and its attributes in VRAM so terrain queries see
+	// the same tiles. The game's normal streaming reclaims these columns.
+	constexpr int first_column = 12;
+	for (int layer = 1; layer < 3; ++layer)
+	{
+		const int base = m_pf_layer[layer].vram_base;
+		for (int row = 0; row < 64; ++row)
+		{
+			for (int col = 0; col < first_column; ++col)
+			{
+				const int dest = base + 2 * (row * 64 + col);
+				const int src = base + 2 * (row * 64 + 2 * first_column - 1 - col);
+				vram_w(dest, m_vram_data[src], 0xffff);
+				vram_w(dest + 1, m_vram_data[src + 1] ^ 0x0200, 0xffff);
+			}
+		}
+	}
+}
+
+void m92_state::m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
 	if ((~m_pf_master_control[2] >> 4) & 1)
 	{
@@ -564,12 +619,65 @@ void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, cons
 	m_pf_layer[1].wide_tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER0, 1);
 	m_pf_layer[1].tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER0, 1);
 
-	m_pf_layer[0].wide_tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER1, 0);
-	m_pf_layer[0].tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER1, 0);
-	m_pf_layer[0].wide_tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER0, 1);
-	m_pf_layer[0].tmap->draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER0, 1);
 }
 
+void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	m92_draw_background(screen, bitmap, cliprect);
+
+	// The front playfield also carries the HUD. Keep its bottom strip in
+	// the original viewport while the scenery behind it can extend.
+	const auto draw_front = [&](const rectangle &area)
+	{
+		if (area.empty())
+			return;
+		m_pf_layer[0].wide_tmap->draw(screen, bitmap, area, TILEMAP_DRAW_LAYER1, 0);
+		m_pf_layer[0].tmap->draw(screen, bitmap, area, TILEMAP_DRAW_LAYER1, 0);
+		m_pf_layer[0].wide_tmap->draw(screen, bitmap, area, TILEMAP_DRAW_LAYER0, 1);
+		m_pf_layer[0].tmap->draw(screen, bitmap, area, TILEMAP_DRAW_LAYER0, 1);
+	};
+	if (m_inthunt_border && cliprect.bottom() >= 224)
+	{
+		draw_front(cliprect & rectangle(cliprect.left(), cliprect.right(), 8, 223));
+		draw_front(cliprect & rectangle(80 + m_inthunt_border, 399 + m_inthunt_border, 224, 247));
+	}
+	else
+		draw_front(cliprect);
+}
+
+
+void m92_state::inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitmap,
+		const rectangle &cliprect, const rectangle &center, inthunt_backdrop backdrop)
+{
+	m92_draw_background(screen, bitmap, center);
+	if (backdrop == inthunt_backdrop::TITLE && !BIT(m_videocontrol, 7))
+		draw_sprites(screen, bitmap, center, true);
+
+	const int left = center.left();
+	const int right = center.right();
+	const bool flipped = flip_screen();
+	bitmap_ind8 &priority = screen.priority();
+	for (int y = center.top(); y <= center.bottom(); ++y)
+	{
+		// The water tilemap repeats every eight tiles. Sample an entire
+		// period in screen phase, with the live gradient and wave effects.
+		const bool water = backdrop == inthunt_backdrop::TITLE && (flipped ? y < 96 : y >= 160);
+		const auto copy_pixel = [&](int x, int reflected)
+		{
+			const int source = water ? left + 128 + ((x - left) & 63) : reflected;
+			bitmap.pix(y, x) = bitmap.pix(y, source);
+			priority.pix(y, x) = priority.pix(y, source);
+		};
+		for (int x = cliprect.left(); x < left; ++x)
+			copy_pixel(x, 2 * left - 1 - x);
+		for (int x = right + 1; x <= cliprect.right(); ++x)
+			copy_pixel(x, 2 * right + 1 - x);
+	}
+
+	// Repaint the center with the original layer and sprite order.
+	bitmap.fill(0, center);
+	screen.priority().fill(0, center);
+}
 
 u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
@@ -583,10 +691,38 @@ u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, co
 	bitmap.fill(0, cliprect);
 
 	m92_update_scroll_positions();
-	m92_draw_tiles(screen, bitmap, cliprect);
-
-	if (~m_videocontrol & 0x80)
-		draw_sprites(screen, bitmap, cliprect);
+	const auto backdrop = inthunt_scene_backdrop();
+	if (m_inthunt_border)
+		inthunt_update_arena_edge();
+	rectangle playfield = cliprect;
+	if (m_inthunt_border)
+	{
+		const auto [left, right] = backdrop == inthunt_backdrop::NONE ? inthunt_playfield_borders() : std::pair{ 0, 0 };
+		const int center = 80 + m_inthunt_border;
+		playfield &= flip_screen()
+			? rectangle(center - right, center + 319 + left, 8, 247)
+			: rectangle(center - left, center + 319 + right, 8, 247);
+	}
+	if (!playfield.empty())
+	{
+		if (backdrop != inthunt_backdrop::NONE)
+			inthunt_draw_backdrop(screen, bitmap, cliprect, playfield, backdrop);
+		m92_draw_tiles(screen, bitmap, playfield);
+		if (!BIT(m_videocontrol, 7))
+		{
+			draw_sprites(screen, bitmap, playfield);
+			if (backdrop == inthunt_backdrop::SHAFT)
+			{
+				// Parts of large sprites can cross into the scenery beside the shaft.
+				const rectangle left(cliprect.left(), playfield.left() - 1, playfield.top(), playfield.bottom());
+				const rectangle right(playfield.right() + 1, cliprect.right(), playfield.top(), playfield.bottom());
+				if (!left.empty())
+					draw_sprites(screen, bitmap, left);
+				if (!right.empty())
+					draw_sprites(screen, bitmap, right);
+			}
+		}
+	}
 
 	return 0;
 }

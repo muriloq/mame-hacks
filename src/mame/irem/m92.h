@@ -37,12 +37,14 @@ public:
 		m_palette(*this, "palette"),
 		m_upd71059c(*this, "upd71059c"),
 		m_mainbank(*this, "mainbank"),
-		m_dsw(*this, "DSW")
+		m_dsw(*this, "DSW"),
+		m_inthunt_format(*this, "INTHUNT_FORMAT")
 	{ }
 
 	void m92(machine_config &config) ATTR_COLD;
 	void m92_banked(machine_config &config) ATTR_COLD;
 	void inthunt(machine_config &config) ATTR_COLD;
+	void inthunt_world(machine_config &config) ATTR_COLD;
 	void lethalth(machine_config &config) ATTR_COLD;
 	void hook(machine_config &config) ATTR_COLD;
 	void psoldier(machine_config &config) ATTR_COLD;
@@ -73,7 +75,7 @@ protected:
 	};
 
 	virtual void video_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD { m_dma_busy = 1; }
+	virtual void machine_reset() override ATTR_COLD;
 
 	memory_share_creator<u16> m_paletteram;
 	memory_share_creator<u16> m_spriteram;
@@ -89,6 +91,20 @@ protected:
 
 	optional_memory_bank m_mainbank;
 	required_ioport m_dsw;
+	optional_ioport m_inthunt_format;
+
+	int m_inthunt_border = 0;
+	bool m_inthunt_world_rom = false;
+	s32 m_inthunt_arena_edge[3] = { -1, -1, -1 };
+	void inthunt_configure_view();
+	bool inthunt_show_playfield();
+	enum class inthunt_backdrop { NONE, TITLE, RANKING, SHAFT };
+	inthunt_backdrop inthunt_scene_backdrop();
+	void inthunt_extend_stage_entry();
+	void inthunt_update_arena_edge();
+	offs_t inthunt_arena_tile(unsigned layer, offs_t index) const;
+	std::pair<int, int> inthunt_playfield_borders();
+	void inthunt_install_limits();
 
 	emu_timer *m_dma_timer = nullptr;
 	s32 m_raster_irq_position = -1;
@@ -114,8 +130,10 @@ protected:
 	TILE_GET_INFO_MEMBER(get_pf_tile_info);
 	u32 screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	TIMER_DEVICE_CALLBACK_MEMBER(scanline_interrupt);
-	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water = false);
 	void m92_update_scroll_positions();
+	void m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &center, inthunt_backdrop backdrop);
 	void m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 
 	void lethalth_map(address_map &map) ATTR_COLD;
@@ -145,7 +163,7 @@ public:
 protected:
 	virtual void video_start() override ATTR_COLD;
 
-	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect) override;
+	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water) override;
 
 private:
 	required_device<okim6295_device> m_oki;
