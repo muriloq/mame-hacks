@@ -1074,6 +1074,7 @@ void m92_state::machine_reset()
 	{
 		const unsigned format = m_inthunt_world_rom ? m_inthunt_format->read() & 3 : 0;
 		m_inthunt_border = format == 2 ? 120 : format == 1 ? 54 : 0;
+		m_inthunt_terrain_actor = 0;
 		inthunt_configure_view();
 		inthunt_update_arena_edge();
 	}
@@ -1174,8 +1175,14 @@ std::pair<int, int> m92_state::inthunt_playfield_borders()
 
 	// Camera events change how the game scrolls. The arena itself continues
 	// at the current camera position when horizontal movement stops.
-	const int extra = std::min(m_inthunt_border, 78);
-	return { extra, extra };
+	return { m_inthunt_border, m_inthunt_border };
+}
+
+std::pair<int, int> m92_state::inthunt_ultrawide_tile_edges(int scroll) const
+{
+	// The streamer leaves at least 78 pixels of usable ring data to each
+	// side. End the source span on whole solid-playfield tiles.
+	return { ((2 + scroll + 7) & ~7) - scroll, ((478 + scroll) & ~7) - scroll };
 }
 
 void m92_state::inthunt_update_arena_edge()
@@ -1224,7 +1231,7 @@ offs_t m92_state::inthunt_arena_tile(unsigned layer, offs_t index) const
 
 void m92_state::inthunt_install_limits()
 {
-	enum class adjustment { LEFT, RIGHT, SPRITE_RADIUS, SIGNED_COMPARE };
+	enum class adjustment { LEFT, RIGHT, SHAFT_SPAWN, SPRITE_RADIUS, SIGNED_COMPARE };
 	struct limit
 	{
 		offs_t instruction;
@@ -1251,6 +1258,10 @@ void m92_state::inthunt_install_limits()
 		{ 0x08656, 0x08659, 0x0070, 1, LEFT, 0x83 },
 		{ 0x0865c, 0x0865f, 0x0070, 2, LEFT, 0xc7 },
 
+		// The camera gates must also recognize negative X at the 21:9 left edge.
+		{ 0x043d8, 0x043d8, 0x0072, 1, SIGNED_COMPARE, 0x7c },
+		{ 0x043f9, 0x043f9, 0x0072, 1, SIGNED_COMPARE, 0x7c },
+
 		// Horizontal torpedo lifetime; terrain and hit checks still precede it.
 		{ 0x09cd1, 0x09cd2, 0x01c0, 2, RIGHT, 0xb8 },
 		{ 0x09cd7, 0x09cd7, 0x0072, 1, SIGNED_COMPARE, 0x7c },
@@ -1266,6 +1277,9 @@ void m92_state::inthunt_install_limits()
 		{ 0x1fcee, 0x1fcee, 0x0072, 1, SIGNED_COMPARE, 0x7c },
 		{ 0x1fcf3, 0x1fcf6, 0x01b0, 2, RIGHT, 0x81 },
 		{ 0xa8522, 0xa8525, 0x0050, 1, LEFT, 0x83 },
+
+		// The shaft's recurring small submarine generator.
+		{ 0xbdea6, 0xbdea9, 0x01b0, 2, SHAFT_SPAWN, 0xc7 },
 	};
 
 	const u8 *const rom = memregion("maincpu")->base();
@@ -1292,20 +1306,38 @@ void m92_state::inthunt_install_limits()
 	{
 		// Instruction fetches on the V33 share its 16-bit program bus;
 		// an immediate may start in either lane and straddle two words.
-		program.install_read_tap(entry.address & ~1U, (entry.address + entry.bytes - 1) | 1,
+		const offs_t start = entry.kind == SPRITE_RADIUS ? entry.instruction : entry.address;
+		program.install_read_tap(start & ~1U, (entry.address + entry.bytes - 1) | 1,
 			"inthunt_display_limit", [this, entry](offs_t offset, u16 &data, u16 mask)
 			{
 				if (!m_inthunt_border || machine().side_effects_disabled() || m_maincpu->pcbase() != entry.instruction)
 					return;
-				const auto [left, right] = inthunt_playfield_borders();
+				auto [left, right] = inthunt_playfield_borders();
+				if (entry.kind == SHAFT_SPAWN)
+				{
+					if (m_maincpu->space(AS_PROGRAM).read_word(0xe0084) != 4
+						|| inthunt_scene_backdrop() != inthunt_backdrop::SHAFT)
+						return;
+					right = m_inthunt_border;
+				}
 				int sprite_extra = std::max(left, right);
 				if (entry.kind == SPRITE_RADIUS && inthunt_scene_backdrop() == inthunt_backdrop::SHAFT)
 					sprite_extra = m_inthunt_border;
 				if (!left && !right && !sprite_extra)
 					return;
 
+				if (entry.kind == SPRITE_RADIUS && offset == (entry.instruction & ~1U))
+				{
+					// The V33's unsigned borrow missed negative sprite X.
+					// Supply the distance used on the left of the arcade center.
+					const s16 x = m_maincpu->state_int(NEC_AW);
+					if (x < 0)
+						m_maincpu->set_state_int(NEC_DW, 0xff - x);
+					return;
+				}
+
 				const u16 value = entry.kind == LEFT ? entry.original - left
-					: entry.kind == RIGHT ? entry.original + right
+					: (entry.kind == RIGHT || entry.kind == SHAFT_SPAWN) ? entry.original + right
 					: entry.kind == SPRITE_RADIUS ? entry.original + sprite_extra
 					: entry.opcode;
 				for (unsigned lane = 0; lane < 2; ++lane)
@@ -1359,7 +1391,11 @@ void m92_state::inthunt_install_limits()
 
 			const u16 stage = program.read_word(0xe0084);
 			if (!stage && data == 0x40)
+			{
 				inthunt_extend_stage_entry();
+				// Preserve the distance from the left edge in both start slots.
+				data -= m_inthunt_border;
+			}
 
 			// Seed the horizontal entrance for both players, then start them
 			// at the expanded left edge on the initial approach.
@@ -1372,19 +1408,79 @@ void m92_state::inthunt_install_limits()
 			}
 		});
 
+	// Move the small submarines in the shaft's event table with its right
+	// edge. This X operand feeds the actor, its sprites and its collision box.
+	const auto rom_word = [rom](offs_t address) { return u16(rom[address]) | (u16(rom[address + 1]) << 8); };
+	if (rom_word(0x15e10) == 0x032e && rom_word(0x15e12) == 0x0647)
+	{
+		const offs_t start = 0x10000 + rom_word(0x15e4a);
+		const offs_t end = 0x10000 + rom_word(0x15e4c);
+		for (offs_t event = start; event + 12 <= end; event += 12)
+		{
+			if (rom_word(event) == 0xffff)
+				break;
+			if (rom_word(event + 2) != 0xde26 || rom_word(event + 4) != 0xb000 || rom_word(event + 6) < 0x1a0)
+				continue;
+			program.install_read_tap(event + 6, event + 7, "inthunt_shaft_submarine_entry",
+				[this](offs_t, u16 &data, u16)
+				{
+					if (m_inthunt_border && !machine().side_effects_disabled() && m_maincpu->pcbase() == 0x15e10
+						&& inthunt_scene_backdrop() == inthunt_backdrop::SHAFT)
+						data += m_inthunt_border;
+				});
+		}
+	}
+
+	// The solid-playfield lookup helpers discard the upper column bits.
+	// Keep their starting column so a probe in the added strip cannot
+	// collide with a tile from the opposite side of the hardware ring.
+	for (const offs_t entry : { 0x6812, 0x68df })
+	{
+		program.install_read_tap(entry & ~1U, entry | 1, "inthunt_terrain_origin",
+			[this, entry, &program](offs_t, u16 &, u16)
+			{
+				if (m_inthunt_border != 120 || machine().side_effects_disabled() || m_maincpu->pcbase() != entry)
+					return;
+				m_inthunt_terrain_actor = m_maincpu->state_int(NEC_BP);
+				const int x = s16(m_maincpu->state_int(NEC_BW));
+				m_inthunt_terrain_column = (x + program.read_word(0xeb70a)) >> 3;
+			});
+	}
+
 	// The solid playfield's tile attributes also feed the game's terrain
 	// tests. Return the same tile as the renderer when sampling this edge.
 	program.install_read_tap(0xd4000, 0xd7fff, "inthunt_arena_terrain",
-		[this](offs_t offset, u16 &data, u16)
+		[this, &program](offs_t offset, u16 &data, u16)
 		{
-			if (m_inthunt_arena_edge[1] < 0 || machine().side_effects_disabled())
+			if (!m_inthunt_border || machine().side_effects_disabled())
 				return;
+
 			const offs_t index = (offset & 0x3fff) / 4;
-			const offs_t source = inthunt_arena_tile(1, index);
-			if (source != index)
+			offs_t source = index;
+			bool reflected = false;
+			if (m_inthunt_border == 120 && m_inthunt_terrain_actor >= 0x500
+				&& m_inthunt_terrain_actor == m_maincpu->state_int(NEC_BP)
+				&& inthunt_playfield_borders().first)
+			{
+				const int distance = (int(index & 63) - m_inthunt_terrain_column + 32) & 63;
+				const int column = m_inthunt_terrain_column + distance - 32;
+				const int scroll = program.read_word(0xeb70a) + 16;
+				const int x = column * 8 - scroll;
+				const auto [left, right] = inthunt_ultrawide_tile_edges(scroll);
+				if (x < left || x >= right)
+				{
+					const int mirror = x < left ? 2 * left - 1 - x : 2 * right - 1 - x;
+					source = (index & ~63U) | (((mirror + scroll) >> 3) & 63);
+					reflected = true;
+				}
+			}
+
+			const offs_t arena = inthunt_arena_tile(1, source);
+			reflected ^= arena != source;
+			if (arena != index || reflected)
 			{
 				const bool attributes = BIT(offset, 1);
-				data = m_vram_data[0x2000 + source * 2 + attributes] ^ (attributes ? 0x0200 : 0);
+				data = m_vram_data[0x2000 + arena * 2 + attributes] ^ (attributes && reflected ? 0x0200 : 0);
 			}
 		});
 

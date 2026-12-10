@@ -102,6 +102,10 @@ protected:
 	inthunt_backdrop inthunt_scene_backdrop();
 	void inthunt_extend_stage_entry();
 	void inthunt_update_arena_edge();
+	std::pair<int, int> inthunt_ultrawide_tile_edges(int scroll) const;
+	void inthunt_draw_ultrawide_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	s32 m_inthunt_terrain_column = 0;
+	u16 m_inthunt_terrain_actor = 0;
 	offs_t inthunt_arena_tile(unsigned layer, offs_t index) const;
 	std::pair<int, int> inthunt_playfield_borders();
 	void inthunt_install_limits();

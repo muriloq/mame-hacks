@@ -361,6 +361,8 @@ void m92_state::video_start()
 		inthunt_install_limits();
 		save_item(NAME(m_inthunt_border));
 		save_item(NAME(m_inthunt_arena_edge));
+		save_item(NAME(m_inthunt_terrain_column));
+		save_item(NAME(m_inthunt_terrain_actor));
 		machine().save().register_postload(save_prepost_delegate(FUNC(m92_state::inthunt_configure_view), this));
 	}
 }
@@ -646,6 +648,34 @@ void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, cons
 }
 
 
+void m92_state::inthunt_draw_ultrawide_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	const int scroll = m_maincpu->space(AS_PROGRAM).read_word(0xeb70a) + 16;
+	auto [left, right] = inthunt_ultrawide_tile_edges(scroll);
+	if (flip_screen())
+		std::tie(left, right) = std::pair{ 480 - right, 480 - left };
+	left += m_inthunt_border;
+	right += m_inthunt_border;
+
+	// The 560-pixel view is wider than the 512-pixel tile ring. Reflect
+	// the live outer scenery and its priority at the two ring boundaries.
+	const rectangle source(left, right - 1, cliprect.top(), cliprect.bottom());
+	m92_draw_tiles(screen, bitmap, source);
+	bitmap_ind8 &priority = screen.priority();
+	for (int y = cliprect.top(); y <= cliprect.bottom(); ++y)
+	{
+		const auto copy_pixel = [&](int x, int from)
+		{
+			bitmap.pix(y, x) = bitmap.pix(y, from);
+			priority.pix(y, x) = priority.pix(y, from);
+		};
+		for (int x = cliprect.left(); x < left; ++x)
+			copy_pixel(x, 2 * left - 1 - x);
+		for (int x = right; x <= cliprect.right(); ++x)
+			copy_pixel(x, 2 * right - 1 - x);
+	}
+}
+
 void m92_state::inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitmap,
 		const rectangle &cliprect, const rectangle &center, inthunt_backdrop backdrop)
 {
@@ -695,9 +725,11 @@ u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, co
 	if (m_inthunt_border)
 		inthunt_update_arena_edge();
 	rectangle playfield = cliprect;
+	bool ultrawide_playfield = false;
 	if (m_inthunt_border)
 	{
 		const auto [left, right] = backdrop == inthunt_backdrop::NONE ? inthunt_playfield_borders() : std::pair{ 0, 0 };
+		ultrawide_playfield = left == 120 && right == 120;
 		const int center = 80 + m_inthunt_border;
 		playfield &= flip_screen()
 			? rectangle(center - right, center + 319 + left, 8, 247)
@@ -707,7 +739,10 @@ u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, co
 	{
 		if (backdrop != inthunt_backdrop::NONE)
 			inthunt_draw_backdrop(screen, bitmap, cliprect, playfield, backdrop);
-		m92_draw_tiles(screen, bitmap, playfield);
+		if (ultrawide_playfield)
+			inthunt_draw_ultrawide_tiles(screen, bitmap, playfield);
+		else
+			m92_draw_tiles(screen, bitmap, playfield);
 		if (!BIT(m_videocontrol, 7))
 		{
 			draw_sprites(screen, bitmap, playfield);
