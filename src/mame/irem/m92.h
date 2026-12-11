@@ -38,7 +38,8 @@ public:
 		m_upd71059c(*this, "upd71059c"),
 		m_mainbank(*this, "mainbank"),
 		m_dsw(*this, "DSW"),
-		m_inthunt_format(*this, "INTHUNT_FORMAT")
+		m_inthunt_format(*this, "INTHUNT_FORMAT"),
+		m_inthunt_players(*this, "P1_P2")
 	{ }
 
 	void m92(machine_config &config) ATTR_COLD;
@@ -92,21 +93,81 @@ protected:
 	optional_memory_bank m_mainbank;
 	required_ioport m_dsw;
 	optional_ioport m_inthunt_format;
+	optional_ioport m_inthunt_players;
+	u16 m_inthunt_fire_held = 0;
+	u64 m_inthunt_fire_started[4]{};
+	u16 inthunt_players_r();
 
 	int m_inthunt_border = 0;
 	bool m_inthunt_world_rom = false;
-	s32 m_inthunt_arena_edge[3] = { -1, -1, -1 };
+	static constexpr int INTHUNT_HISTORY_COLUMNS = 32;
+	static constexpr int INTHUNT_BLOCK_SIZE = 4; // Four 8-pixel hardware tiles per edge.
+	static constexpr int INTHUNT_EDGE_BLOCKS = 8;
+	enum inthunt_edge : unsigned { TOP, BOTTOM, LEFT_EDGE, RIGHT_EDGE };
+	struct inthunt_edge_block
+	{
+		std::pair<u16, u16> cells[INTHUNT_BLOCK_SIZE][INTHUNT_BLOCK_SIZE]{};
+		u32 edges[4][INTHUNT_BLOCK_SIZE]{};
+		u64 graphic = 0;
+		u8 black_cells = 0;
+	};
+	struct inthunt_edge_cache
+	{
+		u64 frame = 0;
+		int first = 0, last = 0;
+		int rows = 0;
+		u16 vram_base = 0;
+		inthunt_edge_block blocks[64 / INTHUNT_BLOCK_SIZE][2][INTHUNT_EDGE_BLOCKS]{};
+	};
+	bool m_inthunt_match_edges[2]{};
+	bool m_inthunt_load_lava = false;
+	inthunt_edge_cache m_inthunt_edges[2];
+	static constexpr int INTHUNT_FINAL_CAMERA_X = 0x0fe0;
+	tilemap_t *m_inthunt_scenery[2]{};
+	s32 m_inthunt_map_stage = -1;
+	s32 m_inthunt_stream_column[2]{};
+	s32 m_inthunt_scenery_camera[2]{};
+	s32 m_inthunt_scenery_pan[2]{};
+	s16 m_inthunt_pan = 0;
+	s16 m_inthunt_shake = 0;
+	s16 m_inthunt_tunnel_shake = 0;
+	bool m_inthunt_mirror_tunnel = false;
+	u16 m_inthunt_stream_source[2]{};
+	u16 m_inthunt_stream_stride[2]{};
+	u8 m_inthunt_stream_row[2]{};
+	s32 m_inthunt_history_column[2][INTHUNT_HISTORY_COLUMNS]{};
+	u16 m_inthunt_history[2][INTHUNT_HISTORY_COLUMNS][64][2]{};
+	static constexpr u16 INTHUNT_ART_PALETTE = 0x2000;
+	static constexpr u16 INTHUNT_ART_COLORS = 256;
+	static constexpr u16 INTHUNT_ART_PRESENT = 0x8000;
+	static constexpr u16 INTHUNT_ART_OPAQUE = 0x4000;
+	static constexpr u16 INTHUNT_ART_SOLID = 0x2000;
+	bitmap_ind16 m_inthunt_mixed_front, m_inthunt_mixed_back;
+	bitmap_ind16 m_inthunt_shaft_front, m_inthunt_shaft_back;
+	void inthunt_load_artwork();
+	static int inthunt_wing_column(int x);
+	static int inthunt_shaft_column(int x);
+	u16 inthunt_shaft_pixel(int x, int row) const;
+	u16 inthunt_mixed_pixel(int x, int row) const;
+	void inthunt_draw_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void inthunt_configure_view();
 	bool inthunt_show_playfield();
 	enum class inthunt_backdrop { NONE, TITLE, RANKING, SHAFT };
 	inthunt_backdrop inthunt_scene_backdrop();
-	void inthunt_extend_stage_entry();
-	void inthunt_update_arena_edge();
-	std::pair<int, int> inthunt_ultrawide_tile_edges(int scroll) const;
-	void inthunt_draw_ultrawide_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void inthunt_prepare_scenery(int stage);
+	void inthunt_record_strip();
+	int inthunt_camera_pan() const;
+	std::pair<u16, u16> inthunt_scenery_tile(unsigned layer, int row, int column, int camera, bool match_edges);
+	std::pair<u16, u16> inthunt_rom_tile(unsigned source, unsigned row, unsigned column) const;
+	std::pair<u16, u16> inthunt_matching_tile(unsigned layer, int row, int column, int first, int last);
+	std::pair<bool, bool> inthunt_edge_sides();
+	bool inthunt_final_arena() const;
+	bool inthunt_final_tunnel() const;
+	static int inthunt_reflect_tunnel_x(int x);
+	u16 inthunt_wave_frame(unsigned layer, int row, int column, u16 code, u16 attributes);
 	s32 m_inthunt_terrain_column = 0;
+	s32 m_inthunt_terrain_row = 0;
 	u16 m_inthunt_terrain_actor = 0;
-	offs_t inthunt_arena_tile(unsigned layer, offs_t index) const;
 	std::pair<int, int> inthunt_playfield_borders();
 	void inthunt_install_limits();
 
@@ -135,10 +196,11 @@ protected:
 	u32 screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	TIMER_DEVICE_CALLBACK_MEMBER(scanline_interrupt);
 	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water = false);
-	void m92_update_scroll_positions();
-	void m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void m92_update_scroll_positions(bool panorama = false, bool shaft = false);
+	void m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama = false);
+	void inthunt_draw_title_waves(bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &center);
 	void inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &center, inthunt_backdrop backdrop);
-	void m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	void m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama = false);
 
 	void lethalth_map(address_map &map) ATTR_COLD;
 	void m92_map(address_map &map) ATTR_COLD;
@@ -146,6 +208,7 @@ protected:
 	void m92_banked_portmap(address_map &map) ATTR_COLD;
 	void m92_base_map(address_map &map) ATTR_COLD;
 	void m92_portmap(address_map &map) ATTR_COLD;
+	void inthunt_world_portmap(address_map &map) ATTR_COLD;
 	void majtitl2_map(address_map &map) ATTR_COLD;
 	void sound_map(address_map &map) ATTR_COLD;
 

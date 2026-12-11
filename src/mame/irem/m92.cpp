@@ -275,6 +275,17 @@ template<int Layer>
 void m92_state::pf_control_w(offs_t offset, u16 data, u16 mem_mask)
 {
 	COMBINE_DATA(&m_pf_layer[Layer].control[offset]);
+	if constexpr (Layer == 1)
+	{
+		if (offset == 2 && m_inthunt_border && inthunt_final_tunnel())
+		{
+			// Compare at the register write, before the game advances
+			// the next frame's scroll counter.
+			const u16 camera = m_maincpu->space(AS_PROGRAM).read_word(0xeb70a);
+			const int shake = s16(m_pf_layer[Layer].control[offset] - camera - 18);
+			m_inthunt_tunnel_shake = (shake >= -8 && shake <= 8) ? shake : 0;
+		}
+	}
 }
 
 /*****************************************************************************/
@@ -355,6 +366,44 @@ void m92_state::m92_portmap(address_map &map)
 	map(0x90, 0x97).w(FUNC(m92_state::pf_control_w<2>));
 	map(0x98, 0x9f).w(FUNC(m92_state::master_control_w));
 	map(0xc0, 0xc1).w(FUNC(m92_state::sound_reset_w));
+}
+
+void m92_state::inthunt_world_portmap(address_map &map)
+{
+	m92_portmap(map);
+	map(0x00, 0x01).r(FUNC(m92_state::inthunt_players_r));
+}
+
+u16 m92_state::inthunt_players_r()
+{
+	u16 inputs = m_inthunt_players->read();
+	if (machine().side_effects_disabled())
+		return inputs;
+
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	// Apply autofire only to live play. The same buttons also enter initials.
+	if (!BIT(m_inthunt_format->read(), 2) || !m_inthunt_world_rom
+		|| program.read_word(0xe0080) != 0x0b2e || BIT(program.read_word(0xe028c), 0))
+	{
+		m_inthunt_fire_held = 0;
+		return inputs;
+	}
+
+	static constexpr u16 buttons[] = { 0x0040, 0x0080, 0x4000, 0x8000 };
+	const u64 frame = m_screen->frame_number();
+	const u16 held = ~inputs;
+	for (unsigned index = 0; index < std::size(buttons); ++index)
+	{
+		const u16 button = buttons[index];
+		if (!(held & button))
+			continue;
+		if (!(m_inthunt_fire_held & button))
+			m_inthunt_fire_started[index] = frame;
+		if ((frame - m_inthunt_fire_started[index]) % 8 >= 4)
+			inputs |= button;
+	}
+	m_inthunt_fire_held = held;
+	return inputs;
 }
 
 void m92_state::m92_banked_portmap(address_map &map)
@@ -736,6 +785,9 @@ static INPUT_PORTS_START( inthunt_world )
 	PORT_CONFSETTING( 0x00, "Original (4:3)" )
 	PORT_CONFSETTING( 0x01, "Widescreen (16:9)" )
 	PORT_CONFSETTING( 0x02, "Ultrawide (21:9)" )
+	PORT_CONFNAME( 0x04, 0x00, "Rapid Fire" )
+	PORT_CONFSETTING( 0x00, DEF_STR( Off ) )
+	PORT_CONFSETTING( 0x04, DEF_STR( On ) )
 INPUT_PORTS_END
 
 
@@ -1064,7 +1116,9 @@ void m92_state::inthunt(machine_config &config)
 void m92_state::inthunt_world(machine_config &config)
 {
 	inthunt(config);
+	m_maincpu->set_addrmap(AS_IO, &m92_state::inthunt_world_portmap);
 	config.set_default_layout(layout_inthunt);
+	m_palette->set_entries(INTHUNT_ART_PALETTE + INTHUNT_ART_COLORS);
 }
 
 void m92_state::machine_reset()
@@ -1075,13 +1129,18 @@ void m92_state::machine_reset()
 		const unsigned format = m_inthunt_world_rom ? m_inthunt_format->read() & 3 : 0;
 		m_inthunt_border = format == 2 ? 120 : format == 1 ? 54 : 0;
 		m_inthunt_terrain_actor = 0;
+		m_inthunt_tunnel_shake = 0;
+		m_inthunt_fire_held = 0;
 		inthunt_configure_view();
-		inthunt_update_arena_edge();
+		inthunt_prepare_scenery(-1);
 	}
 }
 
 void m92_state::inthunt_configure_view()
 {
+	for (auto &edge : m_inthunt_edges)
+		edge.rows = 0;
+
 	// Keep the 320-pixel arcade frame centered at the original scanline rate.
 	const rectangle visible(80, 399 + 2 * m_inthunt_border, 8, 247);
 	if (m_screen->visible_area() != visible)
@@ -1093,6 +1152,8 @@ void m92_state::inthunt_configure_view()
 		const int flipped = -2 * layer + 8 + m_inthunt_border;
 		m_pf_layer[layer].tmap->set_scrolldx(normal, flipped);
 		m_pf_layer[layer].wide_tmap->set_scrolldx(normal - 256, flipped - 256);
+		if (layer)
+			m_inthunt_scenery[layer - 1]->set_scrolldx(normal, flipped);
 	}
 
 	const char *const desired = m_inthunt_border == 120 ? "Ultrawide (21:9)"
@@ -1121,8 +1182,21 @@ bool m92_state::inthunt_show_playfield()
 	address_space &program = m_maincpu->space(AS_PROGRAM);
 	// The stage remains on screen during the continue countdown and Game Over.
 	const u16 scene = program.read_word(0xe0080);
-	if (scene == 0x0b2e || scene == 0x0c04 || scene == 0x0c3e)
+	switch (scene)
+	{
+	case 0x0bb3: // stage clear hold
+	case 0x0bed: // stage clear fade
+	case 0x0ced: // advance to the next stage card
+	case 0x24e2: // stage card setup
+	case 0x2576: // stage card waiting for input
+	case 0x25b5: // stage card hold
+	case 0x25ff: // stage card fade
+		return false;
+	case 0x0b2e: // live stage or attract gameplay
+	case 0x0c04:
+	case 0x0c3e:
 		return true;
+	}
 
 	// Flags and pointers for the two player objects in the World program.
 	const u16 players = program.read_word(0xe0264);
@@ -1147,6 +1221,8 @@ m92_state::inthunt_backdrop m92_state::inthunt_scene_backdrop()
 	case 0x1e6c: // fade to the settled title
 	case 0x1ea5: // title waiting for a coin or start
 	case 0x1f19: // fade on start
+	case 0x1f52: // attract fade setup
+	case 0x1f85: // fade into the attract demo
 		return inthunt_backdrop::TITLE;
 	case 0xc7f8: // ranking entrance
 	case 0xc82b: // ranking hold
@@ -1168,65 +1244,222 @@ std::pair<int, int> m92_state::inthunt_playfield_borders()
 	address_space &program = m_maincpu->space(AS_PROGRAM);
 	const int stage = program.read_word(0xe0084);
 	const u16 scroll_mode = program.read_word(0xe0270);
-	// The vertical shaft in stage 5 and the vertical sections of stage 4
-	// have no horizontal stream. The side columns there are scratch data.
+	// Keep both sides of the vertical passages centered on the shaft.
 	if (stage == 4 || scroll_mode == 2 || scroll_mode == 4)
-		return { 0, 0 };
+		return { m_inthunt_border, m_inthunt_border };
 
-	// Camera events change how the game scrolls. The arena itself continues
-	// at the current camera position when horizontal movement stops.
-	return { m_inthunt_border, m_inthunt_border };
+	const int pan = std::clamp(inthunt_camera_pan(), -m_inthunt_border, m_inthunt_border);
+	return { m_inthunt_border - pan, m_inthunt_border + pan };
 }
 
-std::pair<int, int> m92_state::inthunt_ultrawide_tile_edges(int scroll) const
+int m92_state::inthunt_camera_pan() const
 {
-	// The streamer leaves at least 78 pixels of usable ring data to each
-	// side. End the source span on whole solid-playfield tiles.
-	return { ((2 + scroll + 7) & ~7) - scroll, ((478 + scroll) & ~7) - scroll };
-}
-
-void m92_state::inthunt_update_arena_edge()
-{
-	// These stationary arenas stop streaming scenery after the original
-	// viewport. Phase 4 also does so before entering its vertical shafts.
+	// The last horizontal positions at the native camera stops. Stage 4's
+	// event counter also includes the two drops, so use its X scroll here.
+	static constexpr int ends[] = { 0x16a0, 0x1020, 0x11bf, 0x0f3e, 0, INTHUNT_FINAL_CAMERA_X };
 	address_space &program = m_maincpu->space(AS_PROGRAM);
-	bool arena = false;
-	if (inthunt_show_playfield() && !program.read_word(0xe0270))
-	{
-		const u16 stage = program.read_word(0xe0084);
-		const u16 camera = program.read_word(0xeb700);
-		if (stage == 1)
-			arena = camera >= 0x1000;
-		else if (stage == 2)
-			arena = camera >= 0x119f;
-		else if (stage == 3)
-			arena = (camera >= 0x0620 && camera < 0x0642)
-				|| (camera >= 0x0de0 && camera < 0x0e02) || camera >= 0x151e;
-	}
+	const unsigned stage = program.read_word(0xe0084);
+	const u16 mode = program.read_word(0xe0270);
+	if (stage >= std::size(ends) || !ends[stage] || mode == 2 || mode == 4)
+		return 0;
 
-	for (unsigned layer = 1; layer < 3; ++layer)
+	const int border = m_inthunt_border;
+	if (stage == 5 && inthunt_final_tunnel())
+		return 0;
+
+	const int x = s16(program.read_word(0xeb70a));
+	const int pan = std::clamp(x, border, ends[stage] - border) - x;
+	return std::clamp(pan, -border, border);
+}
+
+bool m92_state::inthunt_final_tunnel() const
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	// The first gate holds the camera at 0x0570 until it opens.
+	return program.read_word(0xe0084) == 5 && program.read_word(0xeb700) > 0x0570;
+}
+
+int m92_state::inthunt_reflect_tunnel_x(int x)
+{
+	return x < 0 ? -1 - x : 639 - x;
+}
+
+bool m92_state::inthunt_final_arena() const
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	return program.read_word(0xe0084) == 5 && program.read_word(0xeb700) >= INTHUNT_FINAL_CAMERA_X;
+}
+
+std::pair<bool, bool> m92_state::inthunt_edge_sides()
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	const unsigned stage = program.read_word(0xe0084);
+	const unsigned camera = program.read_word(0xeb700);
+	const u16 mode = program.read_word(0xe0270);
+	if (stage == 4 || mode == 2 || mode == 4)
+		return { true, true };
+
+	// The bridge and the cave entrances replace whole blocks of VRAM.
+	// Their old streaming descriptors do not describe the new room.
+	if (stage == 2 && camera >= 0x0dc0 && camera < 0x0ee0)
+		return { false, true };
+	const bool cave_transition = stage == 3 && (
+		(camera >= 0x0240 && camera < 0x0400) ||
+		(camera >= 0x05c0 && camera < 0x0641) ||
+		(camera >= 0x0a40 && camera < 0x0ae0) ||
+		(camera >= 0x0d80 && camera < 0x0e00) ||
+		(camera >= 0x1000 && camera < 0x10a0));
+	return { cave_transition, cave_transition };
+}
+
+void m92_state::inthunt_prepare_scenery(int stage)
+{
+	if (m_inthunt_map_stage == stage)
+		return;
+	m_inthunt_map_stage = stage;
+	for (auto &columns : m_inthunt_history_column)
+		std::fill(std::begin(columns), std::end(columns), -1);
+	if (stage < 0 || stage >= 6)
+		return;
+
+	const u8 *const rom = memregion("maincpu")->base();
+	const auto word = [rom](int address) { return u16(rom[address] | (rom[address + 1] << 8)); };
+	for (unsigned plane = 0; plane < 2; ++plane)
 	{
-		// The World program's base X for each scenery plane is the camera
-		// offset plus 16 pixels after applying the playfield skew.
-		const int edge = arena ? ((program.read_word(0xeb70a + 4 * (layer - 1)) + 423) / 8) & 63 : -1;
-		if (m_inthunt_arena_edge[layer] != edge)
+		// The initial horizontal map is the first load in each stage's
+		// playfield event table. Its dimensions are in 32-pixel blocks.
+		const int event = word((plane ? 0x480d : 0x47cb) + stage * 2);
+		const u16 dest = word(event + 4);
+		const u16 dimensions = word(event + 6);
+		const int width = dimensions >> 8;
+		const u16 start_mode = word(word((plane ? 0x47f7 : 0x47b5) + stage * 2) + 4);
+		m_inthunt_stream_stride[plane] = (plane && (start_mode == 0x3fcd || start_mode == 0x3fd0))
+			? 0 : word((plane ? 0x4773 : 0x475d) + stage * 2);
+		m_inthunt_stream_row[plane] = dest >> 8;
+		m_inthunt_stream_column[plane] = ((dest & 0xff) / 4) + 4 * (width - 1);
+		m_inthunt_stream_source[plane] = word(event + 2) + (width - 1) * (dimensions & 0xff) * 2;
+	}
+}
+
+void m92_state::inthunt_record_strip()
+{
+	address_space &program = m_maincpu->space(AS_PROGRAM);
+	const u16 stage = program.read_word(0xe0084);
+	if (stage >= 6 || stage == 4 || program.read_word(0xe0270))
+		return;
+	const u16 segment = m_maincpu->state_int(NEC_AW);
+	if (segment != 0xd400 && segment != 0xd800)
+		return;
+
+	inthunt_prepare_scenery(stage);
+	const unsigned plane = segment == 0xd800;
+	const u16 dest = m_maincpu->state_int(NEC_IY);
+	const int scroll = s16(program.read_word(0xeb70a + plane * 4));
+	const int expected = (scroll + 480) >> 3;
+	const int column = expected + ((((dest & 0xff) / 4) - expected + 32) & 63) - 32;
+	for (int x = column - 64; x < column - 60; ++x)
+	{
+		if (x < 12)
+			continue;
+		const unsigned slot = x & (INTHUNT_HISTORY_COLUMNS - 1);
+		m_inthunt_history_column[plane][slot] = x;
+		const unsigned base = m_pf_layer[plane + 1].vram_base + (x & 63) * 2;
+		for (unsigned row = 0; row < 64; ++row)
 		{
-			m_inthunt_arena_edge[layer] = edge;
-			m_pf_layer[layer].tmap->mark_all_dirty();
+			m_inthunt_history[plane][slot][row][0] = m_vram_data[base + 128 * row];
+			m_inthunt_history[plane][slot][row][1] = m_vram_data[base + 128 * row + 1];
 		}
 	}
+	if (column >= m_inthunt_stream_column[plane])
+	{
+		m_inthunt_stream_column[plane] = column;
+		m_inthunt_stream_source[plane] = m_maincpu->state_int(NEC_DW);
+		m_inthunt_stream_row[plane] = dest >> 8;
+		const offs_t actor = 0xe0000 + m_maincpu->state_int(NEC_BP);
+		m_inthunt_stream_stride[plane] = program.read_word(actor + 0x4e);
+	}
 }
 
-offs_t m92_state::inthunt_arena_tile(unsigned layer, offs_t index) const
+std::pair<u16, u16> m92_state::inthunt_scenery_tile(unsigned layer, int row, int column, int camera, bool match_edges)
 {
-	const int edge = m_inthunt_arena_edge[layer];
-	if (edge < 0)
-		return index;
-	const unsigned distance = (index - edge) & 63;
-	const unsigned columns = (std::min(m_inthunt_border, 78) + 7) / 8 + 2;
-	if (distance >= columns)
-		return index;
-	return (index & ~63U) | ((edge - 1 - distance) & 63);
+	const unsigned plane = layer - 1;
+	const int newest = m_inthunt_stream_column[plane];
+	const auto native = [this, layer, row](int x)
+	{
+		const unsigned offset = m_pf_layer[layer].vram_base + row * 128 + (x & 63) * 2;
+		return std::pair{ m_vram_data[offset], m_vram_data[offset + 1] };
+	};
+
+	if (match_edges && layer == 2 && m_inthunt_map_stage == 2 && row >= 0x10 && row < 0x24)
+	{
+		// The World bridge script lays the same four-block factory
+		// backdrop at successive ring columns. The right wing sees the
+		// next copy before the original 4:3 viewport scrolls into it.
+		const unsigned x = (column - 60) & 15;
+		const unsigned y = row - 0x10;
+		return inthunt_rom_tile(0x3b98 + 2 * (5 * (x / 4) + y / 4), y, x);
+	}
+	if (match_edges && layer == 2 && m_inthunt_map_stage == 3 && row >= 0x0f && row < 0x2f)
+	{
+		const u16 event = m_maincpu->space(AS_PROGRAM).read_word(0xeb700);
+		if (event >= 0x02c0 && event < 0x0400)
+		{
+			// The lava room uploads four adjacent copies on successive
+			// frames. Fetch the whole row from the event's block table.
+			const unsigned x = (column - 12) & 15;
+			const unsigned y = row - 0x0f;
+			return inthunt_rom_tile(0x4b14 + 2 * (8 * (x / 4) + y / 4), y, x);
+		}
+	}
+	if (match_edges && m_inthunt_map_stage != 2)
+	{
+		// Unwrap the hardware scroll register around the camera counter.
+		const int shake = layer == 1 ? m_inthunt_shake : 0;
+		const int scroll = camera + s16(m_pf_layer[layer].control[2] - camera - shake);
+		const int origin = scroll + 80 - 2 * layer;
+		return inthunt_matching_tile(layer, row, column, origin >> 3, (origin + 319) >> 3);
+	}
+
+	if (column < 12)
+		return {};
+
+	// The first arena and its exit replace the streaming map with scripted
+	// VRAM loads. Read the current arena contents instead of predicting
+	// strips from the earlier map and applying its tile palette indices.
+	if (m_inthunt_map_stage == 0 && camera >= (plane ? 0x0b50 : 0x1680))
+		return native(column);
+	if (m_inthunt_map_stage == 5 && camera >= INTHUNT_FINAL_CAMERA_X / int(layer))
+		return native(column);
+	const unsigned slot = column & (INTHUNT_HISTORY_COLUMNS - 1);
+	if (column < newest - 60 && m_inthunt_history_column[plane][slot] == column)
+		return { m_inthunt_history[plane][slot][row][0], m_inthunt_history[plane][slot][row][1] };
+
+	if (column < newest + 4 || !m_inthunt_stream_stride[plane])
+		return native(column);
+
+	// Use the same ROM block references and native tile flips as the
+	// strip loader. The extra tiles live outside the hardware VRAM ring.
+	const int distance = (column - newest) / 4;
+	const unsigned block_row = (row - m_inthunt_stream_row[plane]) & 63;
+	if (block_row >= 44)
+		return {};
+	const unsigned source = m_inthunt_stream_source[plane] + distance * m_inthunt_stream_stride[plane] + (block_row / 4) * 2;
+	return inthunt_rom_tile(source, block_row, column);
+}
+
+std::pair<u16, u16> m92_state::inthunt_rom_tile(unsigned source, unsigned row, unsigned column) const
+{
+	const u8 *const rom = memregion("maincpu")->base();
+	if (source >= 0x10000)
+		return {};
+	const auto word = [rom](unsigned address) { return u16(rom[address] | (rom[address + 1] << 8)); };
+	const u16 descriptor = word(0xa0000 + source);
+	const unsigned address = (descriptor & 0xfffc) << 4;
+	if (address >= 0xc0000)
+		return {};
+	const unsigned flip = descriptor & 3;
+	const unsigned cell = (((row & 3) ^ (BIT(flip, 1) ? 3 : 0)) * 4 + ((column & 3) ^ (BIT(flip, 0) ? 3 : 0))) * 4;
+	return { word(address + cell), u16(word(address + cell + 2) ^ (flip << 9)) };
 }
 
 void m92_state::inthunt_install_limits()
@@ -1277,6 +1510,7 @@ void m92_state::inthunt_install_limits()
 		{ 0x1fcee, 0x1fcee, 0x0072, 1, SIGNED_COMPARE, 0x7c },
 		{ 0x1fcf3, 0x1fcf6, 0x01b0, 2, RIGHT, 0x81 },
 		{ 0xa8522, 0xa8525, 0x0050, 1, LEFT, 0x83 },
+		{ 0xa8526, 0xa8526, 0x007e, 1, SIGNED_COMPARE, 0x7e },
 
 		// The shaft's recurring small submarine generator.
 		{ 0xbdea6, 0xbdea9, 0x01b0, 2, SHAFT_SPAWN, 0xc7 },
@@ -1296,10 +1530,6 @@ void m92_state::inthunt_install_limits()
 	// The spawn routine reads the initial X from either player's start slot.
 	if (rom[0x7b4e] != 0x8b || rom[0x7b4f] != 0x87 || rom[0x7b50] != 0x34 || rom[0x7b51] != 0xb7)
 		return;
-	// The enemy script compares its next event with the current camera.
-	if (rom[0x57ff] != 0x3b || rom[0x5800] != 0x06 || rom[0x5801] != 0x00 || rom[0x5802] != 0xb7)
-		return;
-
 	m_inthunt_world_rom = true;
 	address_space &program = m_maincpu->space(AS_PROGRAM);
 	for (const limit &entry : limits)
@@ -1308,7 +1538,7 @@ void m92_state::inthunt_install_limits()
 		// an immediate may start in either lane and straddle two words.
 		const offs_t start = entry.kind == SPRITE_RADIUS ? entry.instruction : entry.address;
 		program.install_read_tap(start & ~1U, (entry.address + entry.bytes - 1) | 1,
-			"inthunt_display_limit", [this, entry](offs_t offset, u16 &data, u16 mask)
+			"inthunt_display_limit", [this, entry, &program](offs_t offset, u16 &data, u16 mask)
 			{
 				if (!m_inthunt_border || machine().side_effects_disabled() || m_maincpu->pcbase() != entry.instruction)
 					return;
@@ -1336,10 +1566,25 @@ void m92_state::inthunt_install_limits()
 					return;
 				}
 
-				const u16 value = entry.kind == LEFT ? entry.original - left
+				u16 value = entry.kind == LEFT ? std::max(int(entry.original) - left, entry.bytes == 1 ? -128 : -32768)
 					: (entry.kind == RIGHT || entry.kind == SHAFT_SPAWN) ? entry.original + right
 					: entry.kind == SPRITE_RADIUS ? entry.original + sprite_extra
 					: entry.opcode;
+				// The sign-extended byte in CMP cannot encode values
+				// below -128. Handle the remaining range at its branch.
+				if (entry.kind == SIGNED_COMPARE && left > 192)
+				{
+					const int threshold = entry.instruction == 0x1d2f3 ? 0x58
+						: entry.instruction == 0xa8526 ? 0x50
+						: (entry.instruction == 0x09cdd || entry.instruction == 0x1fcee) ? 0x40 : 0x70;
+					if (threshold - left < -128)
+					{
+						const offs_t actor = 0xe0000 + m_maincpu->state_int(NEC_BP);
+						const int x = s16(program.read_word_unaligned(actor + 0x21));
+						if (x < -128 && x >= threshold - left + (entry.instruction == 0xa8526))
+							value = entry.opcode == 0x7d ? 0xeb : 0x7d;
+					}
+				}
 				for (unsigned lane = 0; lane < 2; ++lane)
 				{
 					const unsigned index = offset + lane - entry.address;
@@ -1362,23 +1607,59 @@ void m92_state::inthunt_install_limits()
 	for (const u8 *op = rom; (op = std::search(op, end, std::begin(left_exit), std::end(left_exit))) != end; op += sizeof(left_exit))
 	{
 		const offs_t pc = op - rom;
+		const bool right_check = pc >= 8 && op[-8] == 0xb8 && op[-7] == 0xc0 && op[-6] == 0x01
+			&& op[-5] == 0x3b && op[-4] == 0x46 && op[-3] == 0x21;
+		const bool vertical_check = pc >= 9 && op[-9] == 0x39 && op[-8] == 0x46 && op[-7] == 0x24
+			&& op[-6] == 0xf8 && op[-5] == 0x7d && op[-4] == 0x01 && op[-3] == 0xf9;
+		if ((right_check || vertical_check) && op[-2] == 0x72 && op[-1] == 0x04)
+		{
+			// These checks jump into the same branch with carry from a
+			// different test. Go straight to cleanup when that test fails.
+			for (const offs_t address : { pc - 2, pc - 1 })
+			{
+				program.install_read_tap(address & ~1U, address | 1, "inthunt_actor_exit_gate",
+					[this, pc, address, right_check](offs_t, u16 &data, u16 mask)
+					{
+						if (machine().side_effects_disabled() || m_maincpu->pcbase() != pc - 2
+							|| !inthunt_playfield_borders().first)
+							return;
+						const unsigned shift = (address & 1) * 8;
+						const u8 value = address == pc - 1 ? 6 : right_check ? 0x7c : 0x72;
+						if (mask & (0xff << shift))
+							data = (data & ~(0xff << shift)) | (u16(value) << shift);
+					});
+			}
+		}
+
 		program.install_read_tap((pc + 3) & ~1U, (pc + 4) | 1, "inthunt_actor_exit",
-			[this, pc](offs_t offset, u16 &data, u16 mask)
+			[this, pc, &program](offs_t offset, u16 &data, u16 mask)
 			{
 				if (machine().side_effects_disabled())
 					return;
 				const offs_t instruction = m_maincpu->pcbase();
 				if (instruction != pc && instruction != pc + 4)
 					return;
-				const int left = inthunt_playfield_borders().first;
-				if (!left)
+				const int border = inthunt_playfield_borders().first;
+				if (!border)
 					return;
+				// The World program has a fixed actor pool, shared by enemies,
+				// projectiles and multipart bosses. Reclaim actors that have
+				// passed the arcade edge when the script is running low.
+				const int left = program.read_word(0xe8b04) < 48 ? 0 : border;
 				const offs_t address = instruction == pc ? pc + 3 : pc + 4;
 				if ((address & ~1U) != offset)
 					return;
 				const unsigned shift = (address & 1) * 8;
+				u8 value = instruction == pc ? u8(std::max(0x40 - left, -128)) : 0x7d;
+				if (instruction != pc && left > 192)
+				{
+					const offs_t actor = 0xe0000 + m_maincpu->state_int(NEC_BP);
+					const int x = s16(program.read_word_unaligned(actor + 0x21));
+					if (x < -128 && x >= 0x40 - left)
+						value = 0xeb;
+				}
 				if (mask & (0xff << shift))
-					data = (data & ~(0xff << shift)) | (u16(instruction == pc ? u8(0x40 - left) : 0x7d) << shift);
+					data = (data & ~(0xff << shift)) | (u16(value) << shift);
 			});
 	}
 
@@ -1392,18 +1673,15 @@ void m92_state::inthunt_install_limits()
 			const u16 stage = program.read_word(0xe0084);
 			if (!stage && data == 0x40)
 			{
-				inthunt_extend_stage_entry();
 				// Preserve the distance from the left edge in both start slots.
-				data -= m_inthunt_border;
+				data -= inthunt_playfield_borders().first;
 			}
 
-			// Seed the horizontal entrance for both players, then start them
-			// at the expanded left edge on the initial approach.
+			// Start both players at the expanded left edge on the initial approach.
 			const u16 scroll_mode = program.read_word(0xe0270);
 			if (stage && stage < 6 && stage != 4 && scroll_mode != 2 && scroll_mode != 4 && data == 0x80
 				&& program.read_word(0xe008e) < 8)
 			{
-				inthunt_extend_stage_entry();
 				data = 0x70 - inthunt_playfield_borders().first;
 			}
 		});
@@ -1431,6 +1709,13 @@ void m92_state::inthunt_install_limits()
 		}
 	}
 
+	program.install_read_tap(0x390a, 0x390b, "inthunt_scenery_stream",
+		[this](offs_t, u16 &, u16 mask)
+		{
+			if (m_inthunt_border && (mask & 0xff00) && !machine().side_effects_disabled() && m_maincpu->pcbase() == 0x390b)
+				inthunt_record_strip();
+		});
+
 	// The solid-playfield lookup helpers discard the upper column bits.
 	// Keep their starting column so a probe in the added strip cannot
 	// collide with a tile from the opposite side of the hardware ring.
@@ -1439,58 +1724,93 @@ void m92_state::inthunt_install_limits()
 		program.install_read_tap(entry & ~1U, entry | 1, "inthunt_terrain_origin",
 			[this, entry, &program](offs_t, u16 &, u16)
 			{
-				if (m_inthunt_border != 120 || machine().side_effects_disabled() || m_maincpu->pcbase() != entry)
+				if (!m_inthunt_border || machine().side_effects_disabled() || m_maincpu->pcbase() != entry)
 					return;
 				m_inthunt_terrain_actor = m_maincpu->state_int(NEC_BP);
 				const int x = s16(m_maincpu->state_int(NEC_BW));
-				m_inthunt_terrain_column = (x + program.read_word(0xeb70a)) >> 3;
+				m_inthunt_terrain_column = (x + s16(program.read_word(0xeb70a))) >> 3;
+				const int y = s16(m_maincpu->state_int(NEC_CW));
+				m_inthunt_terrain_row = 375 - y + s16(program.read_word(0xeb70c));
 			});
 	}
 
 	// The solid playfield's tile attributes also feed the game's terrain
 	// tests. Return the same tile as the renderer when sampling this edge.
-	program.install_read_tap(0xd4000, 0xd7fff, "inthunt_arena_terrain",
-		[this, &program](offs_t offset, u16 &data, u16)
+	program.install_read_tap(0xd4000, 0xd7fff, "inthunt_scenery_terrain",
+		[this, &program, rom](offs_t offset, u16 &data, u16)
 		{
-			if (!m_inthunt_border || machine().side_effects_disabled())
+			if (!m_inthunt_border || machine().side_effects_disabled() || m_inthunt_map_stage < 0
+				|| m_inthunt_terrain_actor < 0x500 || m_inthunt_terrain_actor != m_maincpu->state_int(NEC_BP))
+				return;
+			const auto [left, right] = inthunt_playfield_borders();
+			if (!left && !right)
 				return;
 
 			const offs_t index = (offset & 0x3fff) / 4;
-			offs_t source = index;
-			bool reflected = false;
-			if (m_inthunt_border == 120 && m_inthunt_terrain_actor >= 0x500
-				&& m_inthunt_terrain_actor == m_maincpu->state_int(NEC_BP)
-				&& inthunt_playfield_borders().first)
+			const int distance = (int(index & 63) - m_inthunt_terrain_column + 32) & 63;
+			const int column = m_inthunt_terrain_column + distance - 32;
+			const int camera = s16(program.read_word(0xeb70a));
+			const int x = column * 8 - camera;
+			// The optional shaft art marks solid rock independently of
+			// the foreground lip that hides part of a submarine.
+			if (m_inthunt_map_stage == 4 && BIT(offset, 1) && m_maincpu->pcbase() == 0x690e
+				&& program.read_word(0xe0270) == 4)
 			{
-				const int distance = (int(index & 63) - m_inthunt_terrain_column + 32) & 63;
-				const int column = m_inthunt_terrain_column + distance - 32;
-				const int scroll = program.read_word(0xeb70a) + 16;
-				const int x = column * 8 - scroll;
-				const auto [left, right] = inthunt_ultrawide_tile_edges(scroll);
-				if (x < left || x >= right)
+				const offs_t actor = 0xe0000 + m_inthunt_terrain_actor;
+				const int local = s16(program.read_word_unaligned(actor + 0x21)) - 96;
+				const int row = 3176 + s16(program.read_word(0xeb70c)) - s16(program.read_word(actor + 0x24));
+				if (local >= -left && local < 320 + right)
 				{
-					const int mirror = x < left ? 2 * left - 1 - x : 2 * right - 1 - x;
-					source = (index & ~63U) | (((mirror + scroll) >> 3) & 63);
-					reflected = true;
+					const u16 sample = inthunt_shaft_pixel(local, row);
+					if (sample & INTHUNT_ART_PRESENT)
+					{
+						data = (sample & INTHUNT_ART_SOLID) ? 0x1000 : 0;
+						return;
+					}
 				}
 			}
-
-			const offs_t arena = inthunt_arena_tile(1, source);
-			reflected ^= arena != source;
-			if (arena != index || reflected)
+			if (x + 7 >= 96 - left && x < 416 + right && (x + 7 < 96 || x >= 416))
 			{
-				const bool attributes = BIT(offset, 1);
-				data = m_vram_data[0x2000 + arena * 2 + attributes] ^ (attributes && reflected ? 0x0200 : 0);
+				const auto [match_left, match_right] = inthunt_edge_sides();
+				const bool match = x < 96 ? match_left : match_right;
+				const bool mirror = inthunt_final_tunnel();
+				if (match || mirror)
+				{
+					// The bridge and cavern scripts also update VRAM in
+					// place. Only virtualize the terrain reads, never the
+					// read half of those read-modify-write instructions.
+					const offs_t pc = m_maincpu->pcbase();
+					if (pc + 2 >= memregion("maincpu")->bytes() || rom[pc] != 0x26
+						|| (rom[pc + 1] != 0x8a && rom[pc + 1] != 0x8b))
+						return;
+				}
+				if (m_inthunt_map_stage == 3 && BIT(offset, 1))
+				{
+					// Recover the world row from the hardware's 512-pixel ring.
+					const int row = (int(index / 64) - 17) * 8 + 4;
+					const int distance_y = ((row - m_inthunt_terrain_row + 256) & 511) - 256;
+					const u16 sample = inthunt_mixed_pixel(column * 8 - 96 + 4, m_inthunt_terrain_row + distance_y);
+					if (sample & INTHUNT_ART_PRESENT)
+					{
+						data = (data & 0x07ff) | ((sample >> 8 & 31) << 11);
+						return;
+					}
+				}
+				const int scenery_camera = inthunt_final_arena() ? INTHUNT_FINAL_CAMERA_X : camera;
+				const int scenery_column = column + (scenery_camera >> 3) - (camera >> 3);
+				if (mirror)
+				{
+					const int local = x + 4 - 96;
+					const int reflected = (scenery_camera + 96 + inthunt_reflect_tunnel_x(local)) >> 3;
+					const unsigned cell = m_pf_layer[1].vram_base + (index / 64) * 128 + (reflected & 63) * 2;
+					data = m_vram_data[cell + BIT(offset, 1)];
+					return;
+				}
+				const auto [tile, attr] = inthunt_scenery_tile(1, index / 64, scenery_column, scenery_camera, match);
+				data = BIT(offset, 1) ? attr : tile;
 			}
 		});
 
-	program.install_read_tap(0xeb700, 0xeb701, "inthunt_enemy_lookahead",
-		[this](offs_t, u16 &data, u16)
-		{
-			if (!m_inthunt_border || machine().side_effects_disabled() || m_maincpu->pcbase() != 0x57ff)
-				return;
-			data += inthunt_playfield_borders().second;
-		});
 }
 
 
