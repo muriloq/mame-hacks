@@ -1187,6 +1187,8 @@ bool m92_state::inthunt_show_playfield()
 	case 0x0bb3: // stage clear hold
 	case 0x0bed: // stage clear fade
 	case 0x0ced: // advance to the next stage card
+	case 0x2218: // stage introduction hold, also reached after a stage clear
+	case 0x2282: // stage introduction fade
 	case 0x24e2: // stage card setup
 	case 0x2576: // stage card waiting for input
 	case 0x25b5: // stage card hold
@@ -1228,6 +1230,13 @@ m92_state::inthunt_backdrop m92_state::inthunt_scene_backdrop()
 	case 0xc82b: // ranking hold
 	case 0xc861: // ranking fade
 		return inthunt_backdrop::RANKING;
+	case 0x2218: // stage introduction
+	case 0x2282:
+	case 0x24e2: // stage clear/results
+	case 0x2576:
+	case 0x25b5:
+	case 0x25ff:
+		return inthunt_backdrop::CARD;
 	default:
 		const u16 scroll_mode = program.read_word(0xe0270);
 		if ((scroll_mode == 2 || scroll_mode == 4) && inthunt_show_playfield())

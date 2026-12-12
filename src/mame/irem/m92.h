@@ -19,6 +19,8 @@
 #include "screen.h"
 #include "tilemap.h"
 
+#include <map>
+
 
 class m92_state : public driver_device
 {
@@ -152,7 +154,7 @@ protected:
 	void inthunt_draw_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void inthunt_configure_view();
 	bool inthunt_show_playfield();
-	enum class inthunt_backdrop { NONE, TITLE, RANKING, SHAFT };
+	enum class inthunt_backdrop { NONE, TITLE, RANKING, CARD, SHAFT };
 	inthunt_backdrop inthunt_scene_backdrop();
 	void inthunt_prepare_scenery(int stage);
 	void inthunt_record_strip();
@@ -164,7 +166,9 @@ protected:
 	bool inthunt_final_arena() const;
 	bool inthunt_final_tunnel() const;
 	static int inthunt_reflect_tunnel_x(int x);
-	u16 inthunt_wave_frame(unsigned layer, int row, int column, u16 code, u16 attributes);
+	u16 inthunt_wave_frame(unsigned layer, int row, int column, u16 code);
+	void inthunt_cache_wave_frames();
+	std::map<std::array<u16, 16>, u16> m_inthunt_wave_blocks[2];
 	s32 m_inthunt_terrain_column = 0;
 	s32 m_inthunt_terrain_row = 0;
 	u16 m_inthunt_terrain_actor = 0;
@@ -195,10 +199,12 @@ protected:
 	TILE_GET_INFO_MEMBER(get_pf_tile_info);
 	u32 screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	TIMER_DEVICE_CALLBACK_MEMBER(scanline_interrupt);
-	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water = false);
+	enum class sprite_pass { ALL, TITLE_WATER, TITLE_ACTORS, CARD_BACKGROUND, CARD_ACTORS };
+	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, sprite_pass pass = sprite_pass::ALL);
 	void m92_update_scroll_positions(bool panorama = false, bool shaft = false);
 	void m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama = false);
-	void inthunt_draw_title_waves(bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &center);
+	void m92_draw_front(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama);
+	void inthunt_draw_title_waves(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, const rectangle &center, inthunt_backdrop backdrop);
 	void m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama = false);
 
@@ -230,7 +236,7 @@ public:
 protected:
 	virtual void video_start() override ATTR_COLD;
 
-	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool title_water) override;
+	virtual void draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, sprite_pass pass) override;
 
 private:
 	required_device<okim6295_device> m_oki;
