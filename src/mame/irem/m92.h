@@ -126,6 +126,7 @@ protected:
 	inthunt_edge_cache m_inthunt_edges[2];
 	static constexpr int INTHUNT_FINAL_CAMERA_X = 0x0fe0;
 	tilemap_t *m_inthunt_scenery[2]{};
+	tilemap_t *m_inthunt_tunnel_front[2]{};
 	s32 m_inthunt_map_stage = -1;
 	s32 m_inthunt_stream_column[2]{};
 	s32 m_inthunt_scenery_camera[2]{};
@@ -133,7 +134,8 @@ protected:
 	s16 m_inthunt_pan = 0;
 	s16 m_inthunt_shake = 0;
 	s16 m_inthunt_tunnel_shake = 0;
-	bool m_inthunt_mirror_tunnel = false;
+	bool m_inthunt_mirror_playfield = false;
+	bool m_inthunt_viewport_tremor = false;
 	u16 m_inthunt_stream_source[2]{};
 	u16 m_inthunt_stream_stride[2]{};
 	u8 m_inthunt_stream_row[2]{};
@@ -151,10 +153,11 @@ protected:
 	static int inthunt_shaft_column(int x);
 	u16 inthunt_shaft_pixel(int x, int row) const;
 	u16 inthunt_mixed_pixel(int x, int row) const;
+	void inthunt_draw_front_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void inthunt_draw_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void inthunt_configure_view();
 	bool inthunt_show_playfield();
-	enum class inthunt_backdrop { NONE, TITLE, RANKING, CARD, SHAFT };
+	enum class inthunt_backdrop { NONE, TITLE, RANKING, CARD, SHAFT, ENDING };
 	inthunt_backdrop inthunt_scene_backdrop();
 	void inthunt_prepare_scenery(int stage);
 	void inthunt_record_strip();
@@ -165,6 +168,7 @@ protected:
 	std::pair<bool, bool> inthunt_edge_sides();
 	bool inthunt_final_arena() const;
 	bool inthunt_final_tunnel() const;
+	bool inthunt_mirror_playfield() const;
 	static int inthunt_reflect_tunnel_x(int x);
 	u16 inthunt_wave_frame(unsigned layer, int row, int column, u16 code);
 	void inthunt_cache_wave_frames();

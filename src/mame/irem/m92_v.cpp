@@ -410,6 +410,10 @@ std::pair<u16, u16> m92_state::inthunt_matching_tile(unsigned layer, int row, in
 			// each of their 16 cells must keep the seam's collision class.
 			for (const int dy : { 0, -4, 4, -8, 8, -12, 12, -2, 2, -6, 6, -16, 16, -20, 20, -24, 24 })
 			{
+				// Room loads leave unrelated rows elsewhere in the ring.
+				// Preserve the cavern's current horizontal strata.
+				if (dy && (m_inthunt_map_stage == 0 || m_inthunt_map_stage == 3))
+					continue;
 				// Search farther only when the nearby room has too few
 				// distinct blocks to break up the horizontal pattern.
 				if ((dy % 4 || dy < -12 || dy > 12) && count >= 4)
@@ -459,15 +463,16 @@ std::pair<u16, u16> m92_state::inthunt_matching_tile(unsigned layer, int row, in
 				{
 					const unsigned index = (i + seed) % count;
 					const auto &block = candidates[index];
-					unsigned score = 3 * mismatch(*previous, outer, block, inner);
+					const bool cavern = m_inthunt_map_stage == 3 || m_inthunt_map_stage == 0;
+					unsigned score = (cavern ? 32 : 3) * mismatch(*previous, outer, block, inner);
 					// The shaft's resident map has black cells behind
 					// foreground rocks. Avoid exposing them in the wing.
 					score += 8192 * block.black_cells;
-					score += previous->graphic == block.graphic ? 4096 : 0;
+					score += previous->graphic == block.graphic ? (cavern ? 128 : 4096) : 0;
 					if (above)
 					{
-						score += 2 * mismatch(*above, BOTTOM, block, TOP);
-						score += above->graphic == block.graphic ? 2048 : 0;
+						score += (cavern ? 24 : 2) * mismatch(*above, BOTTOM, block, TOP);
+						score += above->graphic == block.graphic ? (cavern ? 64 : 2048) : 0;
 					}
 					if (distance >= 2 && cache.blocks[block_y][side][distance - 2].graphic == block.graphic)
 						score += 96;
@@ -508,7 +513,9 @@ TILE_GET_INFO_MEMBER(m92_state::get_pf_tile_info)
 		const bool use_left = column * 8 < origin_x;
 		const bool match = m_inthunt_match_edges[!use_left] || (layer_number == 2 && m_inthunt_load_lava);
 		std::tie(code, attrib) = inthunt_scenery_tile(layer_number, row, column, camera, match);
-		if (m_inthunt_map_stage == 0)
+		// The boss's cave reuses the old water rows for its ice roof.
+		// Never animate those replacement tiles as surface waves.
+		if (m_inthunt_map_stage == 0 && m_maincpu->space(AS_PROGRAM).read_word(0xeb700) < 0x1680)
 			code = inthunt_wave_frame(layer_number, row, column, code);
 	}
 	else
@@ -516,6 +523,12 @@ TILE_GET_INFO_MEMBER(m92_state::get_pf_tile_info)
 		tile_index = 2 * tile_index + layer->vram_base;
 		code = m_vram_data[tile_index];
 		attrib = m_vram_data[tile_index + 1];
+		if ((&tilemap == m_inthunt_tunnel_front[0] || &tilemap == m_inthunt_tunnel_front[1]) && (attrib & 0x100))
+		{
+			// Mirror the tunnel's foreground scenery, never its HUD/text.
+			code = 0;
+			attrib = 0;
+		}
 	}
 	const int tile = code + ((attrib & 0x8000) << 1);
 
@@ -669,6 +682,16 @@ void m92_state::video_start()
 			scenery->set_transmask(1, 0x00ff, plane ? 0xff00 : 0xff01);
 			scenery->set_transmask(2, 0x0001, plane ? 0xfffe : 0xffff);
 		}
+		for (unsigned wide = 0; wide < 2; ++wide)
+		{
+			auto &front = m_inthunt_tunnel_front[wide];
+			front = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(m92_state::get_pf_tile_info)), TILEMAP_SCAN_ROWS, 8, 8, 64 << wide, 64);
+			front->set_user_data(&m_pf_layer[0]);
+			front->set_scrolldy(-128, -128);
+			front->set_transmask(0, 0xffff, 0x0001);
+			front->set_transmask(1, 0x00ff, 0xff01);
+			front->set_transmask(2, 0x0001, 0xffff);
+		}
 		save_item(NAME(m_inthunt_map_stage));
 		save_item(NAME(m_inthunt_stream_column));
 		save_item(NAME(m_inthunt_stream_source));
@@ -715,7 +738,7 @@ void m92_state::draw_sprites(screen_device &screen, bitmap_ind16 &bitmap, const 
 	const u8 cmask = pri_enabled ? 0x7f : 0xff;
 	const u16 chigh = BIT(m_videocontrol, 15) ? 0x100 : 0;
 	const int center = 80 + m_inthunt_border;
-	const int offset = m_inthunt_pan + m_inthunt_shake;
+	const int offset = m_inthunt_pan + (m_inthunt_viewport_tremor ? 0 : m_inthunt_shake);
 	const int sprite_offset = m_inthunt_border + (flip_screen() ? offset : -offset);
 	const bool wide_playfield = m_inthunt_border && (cliprect.left() < center || cliprect.right() > center + 319);
 
@@ -876,11 +899,17 @@ void m92_state::m92_update_scroll_positions(bool panorama, bool shaft)
 	    previous one.  This is most obvious in Hook & Blademaster.
 	*/
 
+	const bool native_tunnel = m_inthunt_border && inthunt_final_tunnel();
+
 	for (int laynum = 0; laynum < 3; laynum++)
 	{
 		M92_pf_layer_info *layer = &m_pf_layer[laynum];
 		// The shaft boss already shakes playfield 1 in the hardware register.
-		const int shake = laynum == 1 ? 0 : m_inthunt_shake;
+		// The tunnel is composed without tremor, then the complete
+		// extended viewport is moved once. PF1 already contains the
+		// hardware tremor, so cancel it while composing that scene.
+		const int shake = m_inthunt_viewport_tremor ? (laynum == 1 ? -m_inthunt_shake : 0)
+			: laynum == 1 ? 0 : m_inthunt_shake;
 
 		if (m_pf_master_control[laynum] & 0x40)
 		{
@@ -904,14 +933,14 @@ void m92_state::m92_update_scroll_positions(bool panorama, bool shaft)
 
 		layer->tmap->set_scrolly(0, layer->control[0]);
 		layer->wide_tmap->set_scrolly(0, layer->control[0]);
-		if (laynum && m_inthunt_border && (!panorama || (m_inthunt_mirror_tunnel && laynum == 2)))
+		if (laynum && m_inthunt_border && (!panorama || m_inthunt_mirror_playfield || native_tunnel))
 		{
 			const int normal = 2 * laynum + m_inthunt_border;
 			const int flipped = -2 * laynum + 8 + m_inthunt_border;
 			layer->tmap->set_scrolldx(normal, flipped);
 			layer->wide_tmap->set_scrolldx(normal - 256, flipped - 256);
 		}
-		if (laynum && panorama && !(m_inthunt_mirror_tunnel && laynum == 2))
+		if (laynum && panorama && !m_inthunt_mirror_playfield && !native_tunnel)
 		{
 			auto &scenery = *m_inthunt_scenery[laynum - 1];
 			const int layer_x = s16(m_maincpu->space(AS_PROGRAM).read_word(0xeb70a + 4 * (laynum - 1)));
@@ -954,7 +983,7 @@ void m92_state::m92_draw_background(screen_device &screen, bitmap_ind16 &bitmap,
 	{
 		if (BIT(m_pf_master_control[layer], 4))
 			continue;
-		const int pan = panorama ? m_inthunt_scenery_pan[layer - 1] + m_inthunt_shake : 0;
+		const int pan = panorama ? m_inthunt_scenery_pan[layer - 1] + (m_inthunt_viewport_tremor ? 0 : m_inthunt_shake) : 0;
 		const int native_left = 80 + m_inthunt_border + (flip_screen() ? pan : -pan);
 		const rectangle native(native_left, native_left + 319, cliprect.top(), cliprect.bottom());
 		for (unsigned priority = 0; priority < 2; ++priority)
@@ -1098,7 +1127,7 @@ u16 m92_state::inthunt_mixed_pixel(int x, int row) const
 void m92_state::inthunt_draw_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
 	const bool shaft = m_inthunt_map_stage == 4 && m_inthunt_shaft_front.valid();
-	const bool mixed = m_inthunt_map_stage == 3 && m_inthunt_mixed_front.valid();
+	const bool mixed = false; // The cavern now uses its live resident tilemaps.
 	if (!shaft && !mixed)
 		return;
 
@@ -1153,19 +1182,44 @@ void m92_state::inthunt_draw_scenery(screen_device &screen, bitmap_ind16 &bitmap
 	}
 }
 
+void m92_state::inthunt_draw_front_scenery(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+{
+	if (cliprect.empty())
+		return;
+	for (unsigned wide = 0; wide < 2; ++wide)
+	{
+		auto &front = *m_inthunt_tunnel_front[wide];
+		const auto &native = *(wide ? m_pf_layer[0].wide_tmap : m_pf_layer[0].tmap);
+		front.enable(native.enabled());
+		front.set_flip(native.flip());
+		const int offset = wide ? 256 : 0;
+		front.set_scrolldx(m_inthunt_border - offset, 8 + m_inthunt_border - offset);
+		front.set_scroll_rows(native.scroll_rows());
+		for (unsigned row = 0; row < native.scroll_rows(); ++row)
+			front.set_scrollx(row, native.scrollx(row));
+		front.set_scrolly(0, native.scrolly());
+		front.mark_all_dirty();
+		front.draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER1, 0);
+		front.draw(screen, bitmap, cliprect, TILEMAP_DRAW_LAYER0, 1);
+	}
+}
+
 void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, bool panorama)
 {
 	if (cliprect.empty())
 		return;
-	if (m_inthunt_mirror_tunnel)
+	if (m_inthunt_mirror_playfield)
 	{
-		// Move the mirror seam with the camera tremor, then clip the
-		// shaken scene at the real viewport edges. Actors and HUD draw
-		// once, after the priority and scenery planes have been copied.
-		const int shift = flip_screen() ? m_inthunt_shake : -m_inthunt_shake;
-		const int left = 80 + m_inthunt_border + shift;
+		// Copy exactly 54/120 pixels from each edge of the native scene.
+		// Tremor is applied to the completed viewport after actors/HUD,
+		// so it cannot expose a border at either original 4:3 join.
+		const int left = 80 + m_inthunt_border;
 		const rectangle center(left, left + 319, cliprect.top(), cliprect.bottom());
 		m92_draw_background(screen, bitmap, cliprect & center);
+		// PF0 also carries animated foreground water in this tunnel.
+		// Composite its scenery before the reflection so its motion has
+		// the same outer viewport boundary as both background planes.
+		inthunt_draw_front_scenery(screen, bitmap, cliprect & center);
 		bitmap_ind8 &priority = screen.priority();
 		for (int y = cliprect.top(); y <= cliprect.bottom(); ++y)
 			for (int x = cliprect.left(); x <= cliprect.right(); ++x)
@@ -1178,8 +1232,12 @@ void m92_state::m92_draw_tiles(screen_device &screen, bitmap_ind16 &bitmap, cons
 	}
 	else
 	{
-		m92_draw_background(screen, bitmap, cliprect, panorama);
-		if (panorama)
+		// In the final horizontal tunnel, expose the board's scrolling
+		// tilemaps directly. Their ring continues naturally past 4:3;
+		// neither a reflected wing nor a frozen camera belongs here.
+		const bool native_tunnel = m_inthunt_border && inthunt_final_tunnel();
+		m92_draw_background(screen, bitmap, cliprect, panorama && !native_tunnel);
+		if (panorama && !native_tunnel)
 			inthunt_draw_scenery(screen, bitmap, cliprect);
 	}
 
@@ -1201,7 +1259,7 @@ void m92_state::m92_draw_front(screen_device &screen, bitmap_ind16 &bitmap, cons
 	};
 	if (m_inthunt_border)
 	{
-		const int shake = flip_screen() ? m_inthunt_shake : -m_inthunt_shake;
+		const int shake = m_inthunt_viewport_tremor ? 0 : flip_screen() ? m_inthunt_shake : -m_inthunt_shake;
 		const int center = 80 + m_inthunt_border + shake;
 		auto &front = m_pf_layer[0];
 		// The opening briefing is on the front plane. Keep it and the
@@ -1219,6 +1277,14 @@ void m92_state::m92_draw_front(screen_device &screen, bitmap_ind16 &bitmap, cons
 		else
 			draw_front(cliprect & rectangle(center, center + 319, 8, 223));
 		draw_front(cliprect & rectangle(center, center + 319, 224, 247));
+
+		if (panorama && m_inthunt_map_stage == 5)
+		{
+			// The horizontal tunnel's foreground water scrolls normally
+			// through both wings; its HUD stays in the native frame.
+			inthunt_draw_front_scenery(screen, bitmap, cliprect & rectangle(cliprect.left(), center - 1, 8, 247));
+			inthunt_draw_front_scenery(screen, bitmap, cliprect & rectangle(center + 320, cliprect.right(), 8, 247));
+		}
 
 		// The harbour (also the first attract demo) puts its surface
 		// foam on PF0, alongside the HUD. The native water actor updates
@@ -1326,27 +1392,16 @@ void m92_state::inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitma
 	{
 		if (!BIT(m_videocontrol, 7))
 			draw_sprites(screen, bitmap, center, sprite_pass::CARD_BACKGROUND);
-		// Expand the two background panels together, preserving their
-		// authored top/bottom split and fades. Text, scores and sprites
-		// are drawn afterwards at their original size in the centre.
-		const rectangle &visible = screen.visible_area();
-		std::array<u16, 320> pixels;
-		std::array<u8, 320> priorities;
-		for (int y = center.top(); y <= center.bottom(); ++y)
-		{
-			std::copy_n(&bitmap.pix(y, center.left()), pixels.size(), pixels.begin());
-			std::copy_n(&screen.priority().pix(y, center.left()), priorities.size(), priorities.begin());
-			for (int x = cliprect.left(); x <= cliprect.right(); ++x)
-			{
-				const unsigned source = (x - visible.left()) * pixels.size() / visible.width();
-				bitmap.pix(y, x) = pixels[source];
-				screen.priority().pix(y, x) = priorities[source];
-			}
-		}
 		return;
 	}
 	if (backdrop == inthunt_backdrop::TITLE && !BIT(m_videocontrol, 7))
 		draw_sprites(screen, bitmap, center, sprite_pass::TITLE_WATER);
+	if (backdrop == inthunt_backdrop::ENDING)
+	{
+		// Extend scenery only. The authored ending actors and captions
+		// retain their original coordinates in the centered 4:3 frame.
+		inthunt_draw_front_scenery(screen, bitmap, center);
+	}
 
 	const int left = center.left();
 	const int right = center.right();
@@ -1354,6 +1409,10 @@ void m92_state::inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitma
 	bitmap_ind8 &priority = screen.priority();
 	for (int y = center.top(); y <= center.bottom(); ++y)
 	{
+		address_space &program = m_maincpu->space(AS_PROGRAM);
+		if (backdrop == inthunt_backdrop::ENDING && program.read_word(0xe0080) < 0x356e
+			&& (flipped ? y < 96 : y >= 160))
+			continue;
 		// The water tilemap repeats every eight tiles. Sample an entire
 		// period in screen phase, with the live gradient and wave effects.
 		// Use the same water pass in the centre and wings, rather than
@@ -1361,17 +1420,19 @@ void m92_state::inthunt_draw_backdrop(screen_device &screen, bitmap_ind16 &bitma
 		const bool water = backdrop == inthunt_backdrop::TITLE && (flipped ? y < 96 : y >= 160);
 		if (water)
 		{
-			std::array<u16, 64> pixels;
-			std::array<u8, 64> priorities;
-			// Include a complete shoreline curl, not the flat centre strip.
-			const int seed = left + ((flipped ? y >= 80 : y < 176) ? 16 : 128);
-			std::copy_n(&bitmap.pix(y, seed), pixels.size(), pixels.begin());
-			std::copy_n(&priority.pix(y, seed), priorities.size(), priorities.begin());
-			for (int x = cliprect.left(); x <= cliprect.right(); ++x)
+			// Keep the authored water beneath the logo intact. Sampling a
+			// different centre strip introduced dark bands after a coin.
+			for (int x = cliprect.left(); x < left; ++x)
 			{
-				const unsigned source = (x - left) & 63;
-				bitmap.pix(y, x) = pixels[source];
-				priority.pix(y, x) = priorities[source];
+				const int source = left + ((x - left) & 63);
+				bitmap.pix(y, x) = bitmap.pix(y, source);
+				priority.pix(y, x) = priority.pix(y, source);
+			}
+			for (int x = right + 1; x <= cliprect.right(); ++x)
+			{
+				const int source = right - 63 + ((x - right - 1) & 63);
+				bitmap.pix(y, x) = bitmap.pix(y, source);
+				priority.pix(y, x) = priority.pix(y, source);
 			}
 		}
 		else
@@ -1418,22 +1479,15 @@ u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, co
 	std::tie(m_inthunt_match_edges[0], m_inthunt_match_edges[1]) = panoramic ? inthunt_edge_sides() : std::pair{ false, false };
 	m_inthunt_pan = panoramic ? inthunt_camera_pan() : 0;
 	m_inthunt_load_lava = false;
-	m_inthunt_mirror_tunnel = panoramic && inthunt_final_tunnel();
-	m_inthunt_shake = m_inthunt_mirror_tunnel ? m_inthunt_tunnel_shake : 0;
+	m_inthunt_mirror_playfield = panoramic && inthunt_mirror_playfield();
+	m_inthunt_viewport_tremor = panoramic && (m_inthunt_mirror_playfield || inthunt_final_tunnel());
+	m_inthunt_shake = m_inthunt_viewport_tremor ? m_inthunt_tunnel_shake : 0;
 	if (panoramic)
 	{
 		address_space &program = m_maincpu->space(AS_PROGRAM);
 		const u16 camera = program.read_word(0xeb700);
 		const u16 stage = program.read_word(0xe0084);
 		m_inthunt_load_lava = stage == 3 && camera >= 0x02c0 && camera < 0x02c8;
-		// The vertical arena stops at 0x0b00. Its native PF1 X register
-		// oscillates around 18 when the boss hits the shaft wall.
-		if (shaft && stage == 4 && camera == 0x0b00)
-		{
-			const int shake = s16(m_pf_layer[1].control[2] - 18);
-			if (shake >= -3 && shake <= 3)
-				m_inthunt_shake = shake;
-		}
 	}
 	if (m_inthunt_border)
 	{
@@ -1449,15 +1503,34 @@ u32 m92_state::screen_update_m92(screen_device &screen, bitmap_ind16 &bitmap, co
 
 	if (!playfield.empty())
 	{
-		if (backdrop != inthunt_backdrop::NONE && !shaft)
+		if (backdrop != inthunt_backdrop::NONE && backdrop != inthunt_backdrop::CARD && !shaft)
 			inthunt_draw_backdrop(screen, bitmap, cliprect, playfield, backdrop);
-		if (backdrop == inthunt_backdrop::CARD || backdrop == inthunt_backdrop::TITLE)
+		if (backdrop == inthunt_backdrop::TITLE)
 			m92_draw_front(screen, bitmap, playfield, false);
 		else
 			m92_draw_tiles(screen, bitmap, playfield, panoramic);
 		if (!BIT(m_videocontrol, 7))
 			draw_sprites(screen, bitmap, playfield, backdrop == inthunt_backdrop::TITLE ? sprite_pass::TITLE_ACTORS
-				: backdrop == inthunt_backdrop::CARD ? sprite_pass::CARD_ACTORS : sprite_pass::ALL);
+				: sprite_pass::ALL);
+	}
+
+	if (m_inthunt_viewport_tremor && m_inthunt_shake)
+	{
+		const int shift = flip_screen() ? m_inthunt_shake : -m_inthunt_shake;
+		const rectangle area = cliprect & screen.visible_area();
+		for (int y = area.top(); y <= area.bottom(); ++y)
+		{
+			const int begin = shift > 0 ? area.right() : area.left();
+			const int end = shift > 0 ? area.left() - 1 : area.right() + 1;
+			const int step = shift > 0 ? -1 : 1;
+			for (int x = begin; x != end; x += step)
+			{
+				const int source = x - shift;
+				const bool inside = source >= area.left() && source <= area.right();
+				bitmap.pix(y, x) = inside ? bitmap.pix(y, source) : 0;
+				screen.priority().pix(y, x) = inside ? screen.priority().pix(y, source) : 0;
+			}
+		}
 	}
 
 	return 0;
