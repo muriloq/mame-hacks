@@ -1574,6 +1574,10 @@ void m92_state::inthunt_install_limits()
 		{ 0xa8522, 0xa8525, 0x0050, 1, LEFT, 0x83 },
 		{ 0xa8526, 0xa8526, 0x007e, 1, SIGNED_COMPARE, 0x7e },
 
+		// The harbour whales use their own tail-clearance release check.
+		{ 0xafdbb, 0xafdbe, 0xffe0, 1, LEFT, 0x83 },
+		{ 0xafdbf, 0xafdbf, 0x007d, 1, SIGNED_COMPARE, 0x7d },
+
 		// The shaft's recurring small submarine generator.
 		{ 0xbdea6, 0xbdea9, 0x01b0, 2, SHAFT_SPAWN, 0xc7 },
 	};
@@ -1656,16 +1660,17 @@ void m92_state::inthunt_install_limits()
 					return;
 				}
 
-				u16 value = entry.kind == LEFT ? std::max(int(entry.original) - left, entry.bytes == 1 ? -128 : -32768)
+				u16 value = entry.kind == LEFT ? std::max(int(s16(entry.original)) - left, entry.bytes == 1 ? -128 : -32768)
 					: (entry.kind == RIGHT || entry.kind == SHAFT_SPAWN) ? entry.original + right
 					: entry.kind == SPRITE_RADIUS ? entry.original + sprite_extra
 					: entry.opcode;
 				// The sign-extended byte in CMP cannot encode values
 				// below -128. Handle the remaining range at its branch.
-				if (entry.kind == SIGNED_COMPARE && left > 192)
+				if (entry.kind == SIGNED_COMPARE)
 				{
 					const int threshold = entry.instruction == 0x1d2f3 ? 0x58
 						: entry.instruction == 0xa8526 ? 0x50
+						: entry.instruction == 0xafdbf ? -0x20
 						: (entry.instruction == 0x09cdd || entry.instruction == 0x1fcee) ? 0x40 : 0x70;
 					if (threshold - left < -128)
 					{
