@@ -175,6 +175,7 @@ Notes:
 #include "screen.h"
 #include "speaker.h"
 #include "tilemap.h"
+#include "commando_aim_sprites.h"
 
 #include <cmath>
 #include <numbers>
@@ -241,6 +242,8 @@ public:
 		m_aim(*this, "AIM"),
 		m_aim_x(*this, "AIM_X"),
 		m_aim_y(*this, "AIM_Y"),
+		m_move_x(*this, "MOVE_X"),
+		m_move_y(*this, "MOVE_Y"),
 		m_air_support(*this, "AIR_SUPPORT")
 	{ }
 
@@ -274,6 +277,8 @@ private:
 	optional_ioport m_aim;
 	optional_ioport m_aim_x;
 	optional_ioport m_aim_y;
+	optional_ioport m_move_x;
+	optional_ioport m_move_y;
 	optional_ioport m_air_support;
 	struct aim_input
 	{
@@ -293,6 +298,16 @@ private:
 	uint8_t m_aim_angle = 0xff;
 	u64 m_shot_pose_until = 0;
 	uint8_t m_shot_angle = 0;
+	uint8_t m_shot_aim_frame = 0xff;
+	uint8_t m_player_aim_frame = 0xff;
+	uint8_t m_player_walk_frame = 0;
+	uint8_t m_player_walk_tick = 0;
+	uint32_t m_player_last_position = 0;
+	bool m_has_analog_move = false;
+	bool m_move_analog = false;
+	int16_t m_move_vx = 0, m_move_vy = 0;
+	uint8_t m_move_frame = 0xff;
+	std::array<commando_aim::sprite, 28 * commando_aim::WALK_FRAMES> m_player_aim_sprites;
 	bool m_has_expanded_bullets = false;
 	uint8_t m_extra_bullet_ram[EXTRA_BULLETS * BULLET_BYTES]{};
 	uint8_t m_extra_bullet_sprites[EXTRA_BULLETS * SPRITE_BYTES]{};
@@ -342,6 +357,9 @@ private:
 	uint8_t aim_angle_r();
 	unsigned aim_direction_count();
 	aim_input read_aim();
+	aim_input read_stick(unsigned count, uint16_t x, uint16_t y);
+	unsigned movement_direction_count();
+	void install_analog_movement(address_space &program);
 	void install_analog_aim(address_space &program);
 	uint8_t aim_fire_r();
 	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
@@ -356,6 +374,7 @@ private:
 	IRQ_CALLBACK_MEMBER(audiocpu_acknowledge_irq);
 	void draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry);
+	void draw_aiming_player(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entries);
 	void draw_air_support(bitmap_ind16 &bitmap, const rectangle &cliprect, int elapsed);
 	void draw_air_grenades(bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void draw_helicopter_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entry, int base_x);
@@ -431,6 +450,13 @@ void commando_state::video_start()
 	m_fg_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(commando_state::get_fg_tile_info)), TILEMAP_SCAN_ROWS, 8, 8, 32, 32);
 
 	m_fg_tilemap->set_transparent_pen(3);
+	for (unsigned walk = 0; walk < commando_aim::WALK_FRAMES; ++walk)
+	{
+		for (unsigned i = 0; i < 12; ++i)
+			m_player_aim_sprites[i * commando_aim::WALK_FRAMES + walk] = commando_aim::make_sprite(AIM_VELOCITIES_12[i].x, AIM_VELOCITIES_12[i].y, walk);
+		for (unsigned i = 0; i < 16; ++i)
+			m_player_aim_sprites[(12 + i) * commando_aim::WALK_FRAMES + walk] = commando_aim::make_sprite(AIM_VELOCITIES_16[i].x, AIM_VELOCITIES_16[i].y, walk);
+	}
 }
 
 void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprect)
@@ -439,10 +465,19 @@ void commando_state::draw_sprites(bitmap_ind16 &bitmap, const rectangle &cliprec
 	int const air_elapsed = air_pass_elapsed();
 	int const helicopter_x = -56 + 2 * air_elapsed;
 	static constexpr uint8_t palm_frames[] = { 0x02, 0x10, 0x12, 0x10 };
+	// The World sprite list reserves $ff38-$ff43 for P1's two/three tiles.
+	const bool analog_player = m_player_aim_frame < 28
+		&& spriteram[0x138 + 2] && !(spriteram[0x138 + 1] & 0xf0);
 
 	for (int offs = m_spriteram->bytes() - SPRITE_BYTES; offs >= 0; offs -= SPRITE_BYTES)
 	{
 		const uint8_t *const entry = spriteram + offs;
+		if (analog_player && offs >= 0x138 && offs <= 0x140)
+		{
+			if (offs == 0x138)
+				draw_aiming_player(bitmap, cliprect, spriteram + 0x138);
+			continue;
+		}
 		// In gameplay the tree sprites are packed from $fe30 onward. Apply the
 		// opening's four palm poses to the crowns under the passing helicopter.
 		int const x = entry[3] - (BIT(entry[1], 0) ? 256 : 0);
@@ -615,6 +650,28 @@ void commando_state::draw_sprite(bitmap_ind16 &bitmap, const rectangle &cliprect
 		m_gfxdecode->gfx(2)->transpen(bitmap, cliprect, code, color, flipx, flipy, sx, sy, 15);
 }
 
+void commando_state::draw_aiming_player(bitmap_ind16 &bitmap, const rectangle &cliprect, const uint8_t *entries)
+{
+	const int origin_x = entries[3] - (BIT(entries[1], 0) ? 256 : 0);
+	const int origin_y = entries[2];
+	const auto put = [&](int x, int y, uint16_t pen)
+	{
+		if (flip_screen()) { x = 255 - x; y = 255 - y; }
+		if (cliprect.contains(x, y))
+			bitmap.pix(y, x) = pen;
+	};
+	gfx_element *const gfx = m_gfxdecode->gfx(2);
+	const auto &frame = m_player_aim_sprites[m_player_aim_frame * commando_aim::WALK_FRAMES + m_player_walk_frame];
+	for (int y = 0; y < commando_aim::SIZE; ++y)
+		for (int x = 0; x < commando_aim::SIZE; ++x)
+		{
+			const int pen = frame[y * commando_aim::SIZE + x];
+			if (pen != commando_aim::TRANSPARENT)
+				// Undo ROT270, which the screen applies after sprite composition.
+				put(origin_x + 15 - y, origin_y - 8 + x, gfx->colorbase() + pen);
+		}
+}
+
 void commando_state::sprite_latch_w(uint8_t data)
 {
 	m_spriteram->copy();
@@ -622,6 +679,57 @@ void commando_state::sprite_latch_w(uint8_t data)
 		return;
 
 	address_space &program = m_maincpu->space(AS_PROGRAM);
+	const unsigned aim_count = aim_direction_count(), move_count = movement_direction_count();
+	const bool aiming = dual_stick_active(program) && aim_count != 8;
+	const bool moving = move_count != 8 && player_one_active(program);
+	const uint32_t position = (uint32_t(program.read_byte(0xe103)) << 24)
+		| (uint32_t(program.read_byte(0xe104)) << 16)
+		| (uint32_t(program.read_byte(0xe105)) << 8) | program.read_byte(0xe106);
+	if ((aiming || moving) && player_one_active(program)
+		&& program.read_byte(0xe001) == 4 && program.read_byte(0xe100) == 0xff)
+	{
+		const aim_input aim = aiming ? read_aim() : aim_input{};
+		const unsigned count = aim.analog ? aim_count : (moving ? move_count : aim_count);
+		if (aim.analog)
+		{
+			for (unsigned i = 0; i < count; ++i)
+			{
+				const aim_velocity velocity = count == 12 ? AIM_VELOCITIES_12[i] : AIM_VELOCITIES_16[i];
+				if (velocity.x == aim.vx && velocity.y == aim.vy)
+					m_player_aim_frame = (count == 12 ? 0 : 12) + i;
+			}
+		}
+		else if (dual_stick_active(program) && aim_count == 8 && m_aim_angle != 0xff)
+		{
+			// All eight legacy headings exist exactly in the 16-way artwork,
+			// including 45-degree diagonals absent from 12-way movement.
+			const unsigned sector = (((320 - m_aim_angle) & 255) * 16 + 128) / 256 % 16;
+			m_player_aim_frame = 12 + sector;
+		}
+		else if (m_move_frame != 0xff && moving)
+			m_player_aim_frame = m_move_frame;
+		else if (m_screen->frame_number() < m_shot_pose_until && m_shot_aim_frame != 0xff)
+			m_player_aim_frame = m_shot_aim_frame;
+		else if (m_player_aim_frame == 0xff || !(program.read_byte(0xe113) & 0x80))
+		{
+			// Digital movement and manual shooting still select a matching full
+			// body pose. Analog movement supplies its exact sector above.
+			const unsigned angle = program.read_byte(0xe102);
+			const unsigned sector = (((320 - angle) & 255) * count + 128) / 256 % count;
+			m_player_aim_frame = (count == 12 ? 0 : 12) + sector;
+		}
+		// Animate actual displacement, including movement that scrolls the
+		// camera. Firing in place and pressing into a wall keep a stable stance.
+		const bool walking = position != m_player_last_position || program.read_word(0xe057) != 0;
+		m_player_walk_tick = walking ? (m_player_walk_tick + 1) % 24 : 0;
+		m_player_walk_frame = walking ? 1 + m_player_walk_tick / 6 : 0;
+	}
+	else
+	{
+		m_player_aim_frame = 0xff;
+		m_player_walk_frame = m_player_walk_tick = 0;
+	}
+	m_player_last_position = position;
 	capture_helicopter(program);
 	if (!enhancement_enabled(AIR_SUPPORT_SETTING) || !player_one_active(program) || program.read_byte(0xe001) != 4)
 	{
@@ -755,8 +863,13 @@ commando_state::aim_input commando_state::read_aim()
 	if (count == 8)
 		return { m_maincpu->space(AS_PROGRAM).read_byte(0x8b30 + (m_aim->read() & 0x0f)) };
 
-	const int x = int(m_aim_x->read()) - 0x8000;
-	const int y = int(m_aim_y->read()) - 0x8000;
+	return read_stick(count, m_aim_x->read(), m_aim_y->read());
+}
+
+commando_state::aim_input commando_state::read_stick(unsigned count, uint16_t raw_x, uint16_t raw_y)
+{
+	const int x = int(raw_x) - 0x8000;
+	const int y = int(raw_y) - 0x8000;
 	// Ten percent radial neutral zone, after MAME's axis calibration.
 	if (int64_t(x) * x + int64_t(y) * y <= 3277LL * 3277)
 		return {};
@@ -767,6 +880,83 @@ commando_state::aim_input commando_state::read_aim()
 	const unsigned sector = (int(std::floor(turns * count + 0.5)) + int(count)) % count;
 	const aim_velocity velocity = count == 12 ? AIM_VELOCITIES_12[sector] : AIM_VELOCITIES_16[sector];
 	return { uint8_t(64 - (sector * 256 + count / 2) / count), velocity.x, velocity.y, true };
+}
+
+unsigned commando_state::movement_direction_count()
+{
+	if (m_has_analog_move)
+	{
+		switch (m_dual_stick->read() & 0x18)
+		{
+		case 0x08: return 12;
+		case 0x10: return 16;
+		}
+	}
+	return 8;
+}
+
+void commando_state::install_analog_movement(address_space &program)
+{
+	const uint8_t *const rom = memregion("maincpu")->base();
+	// The only caller of $8e52 is the player movement routine. Inject the
+	// heading before its idle test, and velocity before tentative coordinates
+	// are calculated. The original terrain/enemy tests, bounds and scrolling
+	// then accept or reject that same candidate position normally.
+	if (m_decrypted_opcodes[0x8e6a] != 0x7e || m_decrypted_opcodes[0x8ac9] != 0xcd
+		|| rom[0x8aca] != 0x52 || rom[0x8acb] != 0x8e
+		|| m_decrypted_opcodes[0x8b52] != 0xdd || m_decrypted_opcodes[0x8b53] != 0x70
+		|| rom[0x8b54] != 0x0d)
+	{
+		logerror("Analog movement requires the original Commando (World) movement routine\n");
+		return;
+	}
+	program.install_read_tap(0xe004, 0xe005, "analog_movement_input",
+		[this, &program](offs_t, uint8_t &data, uint8_t)
+		{
+			if (machine().side_effects_disabled() || m_maincpu->pcbase() != 0x8e6a
+				|| m_maincpu->state_int(Z80_IX) != 0xe100)
+				return;
+			m_move_analog = false;
+			m_move_frame = 0xff;
+			const unsigned count = movement_direction_count();
+			if (count == 8 || !player_one_active(program) || program.read_byte(0xe001) != 4
+				|| program.read_byte(0xe100) != 0xff)
+				return;
+			const aim_input move = read_stick(count, m_move_x->read(), m_move_y->read());
+			if (!move.analog)
+				return; // Digital controls retain their original eight directions.
+			m_move_analog = true;
+			const auto scale = [](int value, int speed)
+			{
+				const int n = value * speed;
+				return (n + (n < 0 ? -666 : 666)) / 1332;
+			};
+			// Preserve the native cardinal strides: $0126 horizontally and
+			// $0100 vertically, including the game's pixel-aspect correction.
+			m_move_vx = scale(move.vx, 0x126);
+			m_move_vy = scale(move.vy, 0x100);
+			for (unsigned i = 0; i < count; ++i)
+			{
+				const aim_velocity velocity = count == 12 ? AIM_VELOCITIES_12[i] : AIM_VELOCITIES_16[i];
+				if (velocity.x == move.vx && velocity.y == move.vy)
+					m_move_frame = (count == 12 ? 0 : 12) + i;
+			}
+			static constexpr uint8_t directions[] = { 8, 9, 1, 5, 4, 6, 2, 10 };
+			const unsigned sector = (((320 - move.angle) & 255) * 8 + 128) / 256 % 8;
+			data = (data & 0xf0) | directions[sector];
+		});
+	program.install_read_tap(0x8b54, 0x8b54, "analog_movement_velocity",
+		[this, &program](offs_t, uint8_t &, uint8_t)
+		{
+			if (!machine().side_effects_disabled() && m_maincpu->pcbase() == 0x8b52
+				&& m_maincpu->state_int(Z80_IX) == 0xe100 && m_move_analog
+				&& movement_direction_count() != 8 && player_one_active(program))
+			{
+				m_maincpu->set_state_int(Z80_DE, uint16_t(m_move_vx));
+				m_maincpu->set_state_int(Z80_BC, uint16_t(m_move_vy));
+			}
+		});
+	m_has_analog_move = true;
 }
 
 void commando_state::install_analog_aim(address_space &program)
@@ -819,12 +1009,20 @@ uint8_t commando_state::aim_angle_r()
 	{
 		// The game reads this angle only after reserving a bullet slot.
 		m_shot_angle = angle;
+		m_shot_aim_frame = 0xff;
 		if (m_aim_analog && m_aim_angle != 0xff)
 		{
 			// Face the nearest original pose; clockwise wins an exact tie.
 			m_shot_angle = (angle + 15) & 0xe0;
 			if (m_shot_angle == 0x80)
 				m_shot_angle = 0x7f;
+			const unsigned count = aim_direction_count();
+			for (unsigned i = 0; i < count; ++i)
+			{
+				const aim_velocity velocity = count == 12 ? AIM_VELOCITIES_12[i] : AIM_VELOCITIES_16[i];
+				if (velocity.x == m_aim_vx && velocity.y == m_aim_vy)
+					m_shot_aim_frame = (count == 12 ? 0 : 12) + i;
+			}
 			m_pending_aim_slot = m_maincpu->state_int(Z80_IX);
 			m_pending_aim_vx = m_aim_vx;
 			m_pending_aim_vy = m_aim_vy;
@@ -1280,6 +1478,11 @@ static INPUT_PORTS_START( commando_world )
 	PORT_CONFSETTING(    0x02, "12" )
 	PORT_CONFSETTING(    0x04, "16" )
 
+	PORT_CONFNAME( 0x18, 0x00, "Movement Directions (P1)" )
+	PORT_CONFSETTING(    0x00, "8" )
+	PORT_CONFSETTING(    0x08, "12" )
+	PORT_CONFSETTING(    0x10, "16" )
+
 	PORT_START("ENHANCEMENTS")
 	PORT_CONFNAME( 0x01, 0x00, "Air Support (P1)" )
 	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
@@ -1300,6 +1503,13 @@ static INPUT_PORTS_START( commando_world )
 	PORT_START("AIM_Y")
 	PORT_BIT( 0xffff, 0x8000, IPT_AD_STICK_Y ) PORT_NAME("P1 Aim Y (Analog)") PORT_SENSITIVITY(100) PORT_KEYDELTA(0)
 		PORT_CODE(JOYCODE_W_INDEXED(0)) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID)
+
+	PORT_START("MOVE_X")
+	PORT_BIT( 0xffff, 0x8000, IPT_AD_STICK_X ) PORT_NAME("P1 Move X (Analog)") PORT_SENSITIVITY(100) PORT_KEYDELTA(0)
+		PORT_CODE(JOYCODE_X_INDEXED(0)) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID)
+	PORT_START("MOVE_Y")
+	PORT_BIT( 0xffff, 0x8000, IPT_AD_STICK_Y ) PORT_NAME("P1 Move Y (Analog)") PORT_SENSITIVITY(100) PORT_KEYDELTA(0)
+		PORT_CODE(JOYCODE_Y_INDEXED(0)) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID)
 
 	PORT_START("AIR_SUPPORT")
 	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("P1 Air Support")
@@ -1414,6 +1624,15 @@ void commando_state::machine_start()
 		save_item(NAME(m_aim_angle));
 		save_item(NAME(m_shot_pose_until));
 		save_item(NAME(m_shot_angle));
+		save_item(NAME(m_shot_aim_frame));
+		save_item(NAME(m_player_aim_frame));
+		save_item(NAME(m_player_walk_frame));
+		save_item(NAME(m_player_walk_tick));
+		save_item(NAME(m_player_last_position));
+		save_item(NAME(m_move_analog));
+		save_item(NAME(m_move_vx));
+		save_item(NAME(m_move_vy));
+		save_item(NAME(m_move_frame));
 		save_item(NAME(m_extra_bullet_ram));
 		save_item(NAME(m_extra_bullet_sprites));
 		save_item(NAME(m_extra_bullet_buffer));
@@ -1449,6 +1668,11 @@ void commando_state::machine_reset()
 	m_pending_aim_vx = m_pending_aim_vy = 0;
 	m_shot_pose_until = 0;
 	m_shot_angle = 0;
+	m_shot_aim_frame = m_player_aim_frame = m_move_frame = 0xff;
+	m_player_walk_frame = m_player_walk_tick = 0;
+	m_player_last_position = 0;
+	m_move_analog = false;
+	m_move_vx = m_move_vy = 0;
 	m_air_support_held = false;
 	m_air_pass_start = 0;
 	m_air_stock_at_press = 0;
@@ -2009,6 +2233,7 @@ void commando_state::init_commando()
 		rom[0x9393] = 0xc0;
 		install_expanded_bullets(program);
 		install_analog_aim(program);
+		install_analog_movement(program);
 	}
 }
 
