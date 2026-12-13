@@ -34,12 +34,14 @@ A bundled `cfg\choplift.cfg` restores the saved format, turbo setting, and input
 
 ## Play on an external monitor
 
-On Windows, start MAME directly on the external display with `-screen0`. If Windows identifies it as `\\.\DISPLAY5`, use this command.
+Use the [PowerShell monitor-detection instructions](README-mame-hacks.md#detect-monitors-in-powershell) to find the external display's DeviceName. If it is `\\.\DISPLAY5`, use this command:
 
 ```powershell
-.\mame.exe choplift -screen0 '\\.\DISPLAY5' -nowindow -noswitchres -keepaspect
+.\mame-hacks.exe choplift -monitorprovider win32 -screen0 '\\.\DISPLAY5' -nowindow -noswitchres -keepaspect
 ```
 
 Select **Ultrawide (21:9)** to fill a 2560×1080 display at the intended proportions.
+
+For automatic selection based on the saved 21:9 setting, see the [automatic monitor launcher](README-mame-hacks.md#automatically-detect-the-monitor-from-the-saved-game-format). It also supports `choplifter.exe`.
 
 The same `mame.exe` also runs [Commando](README-commando.md).

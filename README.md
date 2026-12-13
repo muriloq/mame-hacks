@@ -1,5 +1,9 @@
 # MAME
 
+## MAME Hacks: Commando, Choplifter and In the Hunt
+
+This fork includes a compact `mame-hacks.exe` for all three games and individual `commando.exe`, `choplifter.exe`, and `inthunt.exe` builds. See the [MAME Hacks guide](README-mame-hacks.md) for controls and settings, [external-monitor and ultrawide setup](README-mame-hacks.md#external-monitors-and-ultrawide-displays), and PowerShell commands that detect ultrawide monitors when launching a game saved in 21:9.
+
 ## What is MAME?
 
 MAME is a multi-purpose emulation framework.
