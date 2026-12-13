@@ -176,11 +176,27 @@ Notes:
 #include "speaker.h"
 #include "tilemap.h"
 
+#include <cmath>
+#include <numbers>
+
 
 namespace {
 
 constexpr uint8_t DUAL_STICK_ROUNDS = 3;
 constexpr uint8_t DUAL_STICK_SHOT_INTERVAL = 3;
+// Native cardinal bullet speed (the World ROM's $029a, doubled), in 8.8 units.
+struct aim_velocity { int16_t x, y; };
+constexpr aim_velocity AIM_VELOCITIES_12[] = {
+	{ 0, 1332 }, { 666, 1154 }, { 1154, 666 }, { 1332, 0 },
+	{ 1154, -666 }, { 666, -1154 }, { 0, -1332 }, { -666, -1154 },
+	{ -1154, -666 }, { -1332, 0 }, { -1154, 666 }, { -666, 1154 }
+};
+constexpr aim_velocity AIM_VELOCITIES_16[] = {
+	{ 0, 1332 }, { 510, 1231 }, { 942, 942 }, { 1231, 510 },
+	{ 1332, 0 }, { 1231, -510 }, { 942, -942 }, { 510, -1231 },
+	{ 0, -1332 }, { -510, -1231 }, { -942, -942 }, { -1231, -510 },
+	{ -1332, 0 }, { -1231, 510 }, { -942, 942 }, { -510, 1231 }
+};
 constexpr uint8_t EXTENDED_SHOT_LIFETIME = 23;
 constexpr int ORIGINAL_BULLETS = 6;
 constexpr int EXTRA_BULLETS = 4;
@@ -223,6 +239,8 @@ public:
 		m_dual_stick(*this, "DUAL_STICK"),
 		m_enhancements(*this, "ENHANCEMENTS"),
 		m_aim(*this, "AIM"),
+		m_aim_x(*this, "AIM_X"),
+		m_aim_y(*this, "AIM_Y"),
 		m_air_support(*this, "AIR_SUPPORT")
 	{ }
 
@@ -254,7 +272,22 @@ private:
 	optional_ioport m_dual_stick;
 	optional_ioport m_enhancements;
 	optional_ioport m_aim;
+	optional_ioport m_aim_x;
+	optional_ioport m_aim_y;
 	optional_ioport m_air_support;
+	struct aim_input
+	{
+		uint8_t angle = 0xff;
+		int16_t vx = 0, vy = 0;
+		bool analog = false;
+	};
+	bool m_has_analog_aim = false;
+	uint8_t m_aim_mode = 8;
+	bool m_aim_analog = false;
+	int16_t m_aim_vx = 0, m_aim_vy = 0;
+	bool m_pending_aim = false;
+	uint16_t m_pending_aim_slot = 0;
+	int16_t m_pending_aim_vx = 0, m_pending_aim_vy = 0;
 	bool m_aim_held = false;
 	u64 m_aim_next_fire = 0;
 	uint8_t m_aim_angle = 0xff;
@@ -307,6 +340,9 @@ private:
 	void capture_helicopter(address_space &program);
 	int air_pass_elapsed() const;
 	uint8_t aim_angle_r();
+	unsigned aim_direction_count();
+	aim_input read_aim();
+	void install_analog_aim(address_space &program);
 	uint8_t aim_fire_r();
 	void aim_burst_operand_r(address_space &program, offs_t offset, uint8_t &data);
 	void aim_shot_queue_r(address_space &program, uint8_t &data);
@@ -700,9 +736,81 @@ void commando_state::install_expanded_bullets(address_space &program)
 	m_has_expanded_bullets = true;
 }
 
+unsigned commando_state::aim_direction_count()
+{
+	if (m_has_analog_aim)
+	{
+		switch (m_dual_stick->read() & 6)
+		{
+		case 2: return 12;
+		case 4: return 16;
+		}
+	}
+	return 8;
+}
+
+commando_state::aim_input commando_state::read_aim()
+{
+	const unsigned count = aim_direction_count();
+	if (count == 8)
+		return { m_maincpu->space(AS_PROGRAM).read_byte(0x8b30 + (m_aim->read() & 0x0f)) };
+
+	const int x = int(m_aim_x->read()) - 0x8000;
+	const int y = int(m_aim_y->read()) - 0x8000;
+	// Ten percent radial neutral zone, after MAME's axis calibration.
+	if (int64_t(x) * x + int64_t(y) * y <= 3277LL * 3277)
+		return {};
+
+	// Screen-space up is zero; sectors advance clockwise. Native angles run
+	// counterclockwise from right, over a full unsigned byte.
+	const double turns = std::atan2(double(x), -double(y)) / (2 * std::numbers::pi);
+	const unsigned sector = (int(std::floor(turns * count + 0.5)) + int(count)) % count;
+	const aim_velocity velocity = count == 12 ? AIM_VELOCITIES_12[sector] : AIM_VELOCITIES_16[sector];
+	return { uint8_t(64 - (sector * 256 + count / 2) / count), velocity.x, velocity.y, true };
+}
+
+void commando_state::install_analog_aim(address_space &program)
+{
+	const uint8_t *const rom = memregion("maincpu")->base();
+	// Verify the four native velocity writes and the jump after initialization.
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		const offs_t pc = i < 2 ? 0x93c6 + 3 * i : 0x93cf + 3 * (i - 2);
+		if (m_decrypted_opcodes[pc] != 0xdd || m_decrypted_opcodes[pc + 1] != (i & 1 ? 0x75 : 0x74)
+			|| rom[pc + 2] != 0x0b + i)
+		{
+			logerror("Analog aim requires the original Commando (World) bullet initialization\n");
+			return;
+		}
+	}
+	if (m_decrypted_opcodes[0x93d9] != 0xc3 || rom[0x93da] != 0x47 || rom[0x93db] != 0x86)
+	{
+		logerror("Analog aim requires the original Commando (World) bullet initialization exit\n");
+		return;
+	}
+	program.install_read_tap(0x93da, 0x93da, "analog_bullet_velocity",
+		[this, &program](offs_t, uint8_t &, uint8_t)
+		{
+			if (machine().side_effects_disabled() || m_maincpu->pcbase() != 0x93d9 || !m_pending_aim)
+				return;
+			m_pending_aim = false;
+			if (!dual_stick_active(program) || m_maincpu->state_int(Z80_IX) != m_pending_aim_slot)
+				return;
+			// Keep the native position updates, collision checks and sprite records.
+			// Velocity words are stored high byte first in each bullet's RAM slot.
+			program.write_byte(m_pending_aim_slot + 0x0b, uint16_t(m_pending_aim_vx) >> 8);
+			program.write_byte(m_pending_aim_slot + 0x0c, uint16_t(m_pending_aim_vx) & 0xff);
+			program.write_byte(m_pending_aim_slot + 0x0d, uint16_t(m_pending_aim_vy) >> 8);
+			program.write_byte(m_pending_aim_slot + 0x0e, uint16_t(m_pending_aim_vy) & 0xff);
+		});
+	m_has_analog_aim = true;
+}
+
 uint8_t commando_state::aim_angle_r()
 {
 	address_space &program = m_maincpu->space(AS_PROGRAM);
+	if (!machine().side_effects_disabled())
+		m_pending_aim = false;
 	if (!dual_stick_active(program))
 		return program.read_byte(0xe102);
 
@@ -711,6 +819,17 @@ uint8_t commando_state::aim_angle_r()
 	{
 		// The game reads this angle only after reserving a bullet slot.
 		m_shot_angle = angle;
+		if (m_aim_analog && m_aim_angle != 0xff)
+		{
+			// Face the nearest original pose; clockwise wins an exact tie.
+			m_shot_angle = (angle + 15) & 0xe0;
+			if (m_shot_angle == 0x80)
+				m_shot_angle = 0x7f;
+			m_pending_aim_slot = m_maincpu->state_int(Z80_IX);
+			m_pending_aim_vx = m_aim_vx;
+			m_pending_aim_vy = m_aim_vy;
+			m_pending_aim = true;
+		}
 		m_shot_pose_until = m_screen->frame_number() + 8;
 	}
 	return angle;
@@ -918,33 +1037,59 @@ uint8_t commando_state::aim_fire_r()
 	if (machine().side_effects_disabled())
 		return original;
 
+	const unsigned mode = aim_direction_count();
+	if (mode != m_aim_mode)
+	{
+		// Do not reinterpret a queued burst's old heading in a new mode.
+		if (dual_stick_active(program) && program.read_byte(0xe001) == 4)
+			program.write_byte(0xe089, 0);
+		m_aim_mode = mode;
+		m_aim_angle = 0xff;
+		m_aim_analog = false;
+		m_aim_held = false;
+		m_pending_aim = false;
+		m_aim_next_fire = 0;
+		m_shot_pose_until = 0;
+	}
+
 	if (!dual_stick_active(program) || program.read_byte(0xe001) != 4)
 	{
 		m_aim_held = false;
 		m_aim_angle = 0xff;
+		m_aim_analog = false;
+		m_pending_aim = false;
 		m_shot_pose_until = 0;
 		return original;
 	}
 
-	// Use the game's movement-to-angle table, including its diagonal ordering.
-	uint8_t const angle = program.read_byte(0x8b30 + (m_aim->read() & 0x0f));
+	const aim_input aim = read_aim();
+	const auto latch_aim = [this, &aim]()
+	{
+		m_aim_angle = aim.angle;
+		m_aim_analog = aim.analog;
+		m_aim_vx = aim.vx;
+		m_aim_vy = aim.vy;
+	};
 	bool const was_held = m_aim_held;
-	m_aim_held = angle != 0xff;
+	m_aim_held = aim.angle != 0xff;
 	uint8_t const queued = program.read_byte(0xe089);
 	if (!queued)
+	{
 		m_aim_angle = 0xff;
+		m_aim_analog = false;
+	}
 	if (!m_aim_held)
 		return original;
 
 	if (m_aim_angle != 0xff || ((original & 7) == 1))
-		m_aim_angle = angle;
+		latch_aim();
 
 	u64 const frame = m_screen->frame_number();
 	if (!queued && (!was_held || frame >= m_aim_next_fire))
 	{
 		// Start a fresh burst without adding to a burst still being fired.
 		m_aim_next_fire = frame + DUAL_STICK_ROUNDS * DUAL_STICK_SHOT_INTERVAL;
-		m_aim_angle = angle;
+		latch_aim();
 		return (original & ~7) | 1;
 	}
 	return original;
@@ -997,7 +1142,7 @@ void commando_state::initials_fire_r(address_space &program, uint8_t &data)
 
 	// Don't let a right-stick direction confirm a letter if the controller
 	// also reports it through the assigned fire input.
-	if (dual_stick_active(program) && (m_aim->read() & 0x0f))
+	if (dual_stick_active(program) && read_aim().angle != 0xff)
 	{
 		data &= ~7;
 		return;
@@ -1130,6 +1275,10 @@ static INPUT_PORTS_START( commando_world )
 	PORT_CONFNAME( 0x01, 0x00, "Dual Stick (P1)" )
 	PORT_CONFSETTING(    0x00, DEF_STR( Off ) )
 	PORT_CONFSETTING(    0x01, DEF_STR( On ) )
+	PORT_CONFNAME( 0x06, 0x00, "Aim Directions (P1)" )
+	PORT_CONFSETTING(    0x00, "8" )
+	PORT_CONFSETTING(    0x02, "12" )
+	PORT_CONFSETTING(    0x04, "16" )
 
 	PORT_START("ENHANCEMENTS")
 	PORT_CONFNAME( 0x01, 0x00, "Air Support (P1)" )
@@ -1144,6 +1293,13 @@ static INPUT_PORTS_START( commando_world )
 	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_8WAY PORT_NAME("P1 Aim Left")
 	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_8WAY PORT_NAME("P1 Aim Down")
 	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_8WAY PORT_NAME("P1 Aim Up")
+
+	PORT_START("AIM_X")
+	PORT_BIT( 0xffff, 0x8000, IPT_AD_STICK_X ) PORT_NAME("P1 Aim X (Analog)") PORT_SENSITIVITY(100) PORT_KEYDELTA(0)
+		PORT_CODE(JOYCODE_Z_INDEXED(0)) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID)
+	PORT_START("AIM_Y")
+	PORT_BIT( 0xffff, 0x8000, IPT_AD_STICK_Y ) PORT_NAME("P1 Aim Y (Analog)") PORT_SENSITIVITY(100) PORT_KEYDELTA(0)
+		PORT_CODE(JOYCODE_W_INDEXED(0)) PORT_CODE_DEC(INPUT_CODE_INVALID) PORT_CODE_INC(INPUT_CODE_INVALID)
 
 	PORT_START("AIR_SUPPORT")
 	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("P1 Air Support")
@@ -1245,6 +1401,14 @@ void commando_state::machine_start()
 	save_item(NAME(m_irq_vector));
 	if (m_dual_stick)
 	{
+		save_item(NAME(m_aim_mode));
+		save_item(NAME(m_aim_analog));
+		save_item(NAME(m_aim_vx));
+		save_item(NAME(m_aim_vy));
+		save_item(NAME(m_pending_aim));
+		save_item(NAME(m_pending_aim_slot));
+		save_item(NAME(m_pending_aim_vx));
+		save_item(NAME(m_pending_aim_vy));
 		save_item(NAME(m_aim_held));
 		save_item(NAME(m_aim_next_fire));
 		save_item(NAME(m_aim_angle));
@@ -1277,6 +1441,12 @@ void commando_state::machine_reset()
 	m_aim_held = false;
 	m_aim_next_fire = 0;
 	m_aim_angle = 0xff;
+	m_aim_mode = m_dual_stick ? aim_direction_count() : 8;
+	m_aim_analog = false;
+	m_aim_vx = m_aim_vy = 0;
+	m_pending_aim = false;
+	m_pending_aim_slot = 0;
+	m_pending_aim_vx = m_pending_aim_vy = 0;
 	m_shot_pose_until = 0;
 	m_shot_angle = 0;
 	m_air_support_held = false;
@@ -1838,6 +2008,7 @@ void commando_state::init_commando()
 		rom[0x9392] = 0x05;
 		rom[0x9393] = 0xc0;
 		install_expanded_bullets(program);
+		install_analog_aim(program);
 	}
 }
 

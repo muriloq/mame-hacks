@@ -29,7 +29,7 @@ Press **Tab → Machine Settings / Machine Configuration** to configure each gam
 
 | Game | Settings |
 | --- | --- |
-| Commando | Dual Stick (P1), Air Support (P1), More Bullets (P1) |
+| Commando | Dual Stick (P1), Aim Directions (P1): 8/12/16, Air Support (P1), More Bullets (P1) |
 | Choplifter | Screen Format (Reset Required), Side-Fire Turbo |
 | In the Hunt | Screen Format (Reset Required), Rapid Fire, Invincibility |
 
