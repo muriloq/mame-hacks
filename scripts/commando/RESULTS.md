@@ -6,7 +6,7 @@ On 2026-12-14 the updated external beam search completed twelve stages with
 16-way movement/aiming, Air Support and More Bullets. The first eight stages
 are unique; the following four repeat earlier areas.
 
-[Watch the twelve-stage run on YouTube](https://youtu.be/cwlbgrwp1s0) (unlisted).
+[Watch the twelve-stage run on YouTube](https://youtu.be/cwlbgrwp1s0).
 The movie starts in gameplay, omits the boot sequence and includes game audio.
 
 | Measurement | Result |
