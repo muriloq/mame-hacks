@@ -14,6 +14,8 @@ local controls, axes, driver = {}, {}, {}
 local work
 local input_file
 local air_start, air_used, min_lives, hurt, start_stage, start_phase, initial_lives
+local objectives, objective_taps = {}, {}
+local function structure_type(t) return t==5 or t==0x0e or t==0x2e end
 local function encode(x)
  local t = type(x)
  if t == 'boolean' or t == 'number' then return tostring(x) end
@@ -80,6 +82,24 @@ local function observe()
  end
  for a=0xe600,0xe6e0,32 do target(a) end
  for a=0xe800,0xe850,16 do if byte(a+6)==0 then target(a) end end
+ local pickups, officers, structures = {}, {}, {}
+ local function nearest_target(list,a)
+  local dx,dy=byte(a+3)-x,byte(a+5)-y
+  if byte(a+5)<8 or byte(a+5)>240 then return end
+  local d=math.sqrt(dx*dx+dy*dy)
+  if not list.distance or d<list.distance then
+   list.dx,list.dy,list.distance=dx,dy,d
+  end
+ end
+ for a=0xe500,0xe5e0,32 do
+  if byte(a)==255 then
+   if byte(a+0x13)==0x23 then nearest_target(pickups,a)
+   elseif structure_type(byte(a+0x13)) then nearest_target(structures,a) end
+  end
+ end
+ for a=0xe600,0xe6e0,32 do
+  if byte(a)==255 and byte(a+0x13)==0x0a then nearest_target(officers,a) end
+ end
  local threat = 1000
  for a=0xe2c0,0xe3a0,32 do
   if byte(a)==255 then
@@ -92,7 +112,11 @@ local function observe()
   stage=byte(0xeda9),lives=byte(0xeda0),player=byte(0xe100),mode=byte(0xe000),phase=byte(0xe001),
   fort=byte(0xe09f),remaining=byte(0xe0a0),exit=byte(0xe11a),enemies=enemies,score=score,
   grenades=bcd(byte(0xeda8)),threat=threat,target_dx=tx,target_dy=ty,
-  air_active=value('m_air_pass_start')~=0,air_count=value('m_air_grenade_count'),frame=m.screens[':screen']:frame_number()}
+  pickup_dx=pickups.dx,pickup_dy=pickups.dy,pickup_distance=pickups.distance,
+  officer_dx=officers.dx,officer_dy=officers.dy,officer_distance=officers.distance,
+  structure_dx=structures.dx,structure_dy=structures.dy,structure_distance=structures.distance,
+  air_active=value('m_air_pass_start')~=0 and m.screens[':screen']:frame_number()-value('m_air_pass_start')<202,
+  air_count=value('m_air_grenade_count'),frame=m.screens[':screen']:frame_number()}
 end
 -- Input execution: policies are resolved per frame; file replays are exact.
 local function axis(sector)
@@ -114,7 +138,11 @@ local function apply()
  if not aim then
   local o=observe()
   aim=0
-  if job.aim=='auto' and o.target_dx then
+  if job.aim=='officer' and o.officer_dx then
+   aim=math.floor(math.atan(o.officer_dx,o.officer_dy)*16/(2*math.pi)+0.5)%16
+  elseif job.aim=='structure' and o.structure_dx then
+   aim=math.floor(math.atan(o.structure_dx,o.structure_dy)*16/(2*math.pi)+0.5)%16
+  elseif (job.aim=='auto' or job.aim=='officer' or job.aim=='structure') and o.target_dx then
    aim=math.floor(math.atan(o.target_dx,o.target_dy)*16/(2*math.pi)+0.5)%16
   elseif job.aim=='sweep' then aim=math.floor(step/12)%5-2;aim=aim%16 end
  end
@@ -130,6 +158,7 @@ end
 local function result()
  local o=observe()
  o.id=job.id;o.frames=step;o.dead=hurt;o.min_lives=min_lives;o.air_used=air_used
+ for key,v in pairs(objectives) do o[key]=v end
  o.goal=o.stage>start_stage
  local raw=work:read_block(0,work.size*work.count)
  local f=assert(io.open(artifact('results/'..job.id..'.ram'),'wb'));f:write(raw);f:close()
@@ -159,6 +188,8 @@ end
 local function start()
  local o=observe()
  step=0;last_frame=o.frame;hurt=false;min_lives=o.lives;initial_lives=o.lives;air_start=value('m_air_pass_start');air_used=false;start_stage=o.stage;start_phase=o.phase
+ objectives={grenades_collected=0,pickups_collected=0,officers_killed=0,
+  structures_destroyed=0,structure_hits=0,air_calls=0,air_fort_stage=-1,air_overstock_calls=0}
  if job.aim:sub(1,5)=='file:' and not recording then
   local request=io.open('record-video.txt','r')
   if request then
@@ -175,7 +206,7 @@ local function start()
  end
  input_file=assert(io.open(artifact('inputs/'..job.id..'.tsv'),'w'))
  if job.frames==0 then input_file:close();input_file=nil;emu.pause();result();return end
- phase='running';apply();emu.unpause()
+ phase='arming';apply();emu.pause()
 end
 -- One command per worker; '=' continues the current state without loading.
 local function poll()
@@ -200,6 +231,25 @@ local function main()
  for key,index in pairs(m.devices[':'].items) do driver[key]=emu.item(index) end
  for key,index in pairs(m.devices[':maincpu'].items) do if key=='0/e000-fdff' then work=emu.item(index) end end
  assert(work,'Raw RAM not found')
+ -- Count actual native game events, never inferred disappearances or score.
+ objective_taps[1]=m.devices[':maincpu'].spaces.program:install_write_tap(0xeda8,0xeda8,'search pickup events',function(_,data)
+  if phase~='running' then return end
+  local pc=m.devices[':maincpu'].state.PC.value
+  if pc>=0x3110 and pc<=0x3113 and bcd(data)>bcd(byte(0xeda8)) then
+   objectives.grenades_collected=objectives.grenades_collected+bcd(data)-bcd(byte(0xeda8))
+   objectives.pickups_collected=objectives.pickups_collected+1
+  end
+ end)
+ objective_taps[2]=m.devices[':maincpu'].spaces.program:install_write_tap(0xe500,0xe6ff,'search defeat events',function(a,data)
+  if phase~='running' or a%32~=0 or byte(a)~=255 or data~=0x3f then return end
+  local t=byte(a+0x13)
+  if a>=0xe600 and t==0x0a then objectives.officers_killed=objectives.officers_killed+1
+  elseif a<0xe600 and structure_type(t) then
+   objectives.structure_hits=objectives.structure_hits+1
+   -- Type 5 buildings survive their first grenade hit; byte 18 is damage.
+   if t~=5 or byte(a+0x18)~=0 then objectives.structures_destroyed=objectives.structures_destroyed+1 end
+  end
+ end)
  local schema={}
  for key,item in pairs(driver) do
   if key:find('m_aim_',1,true) or key:find('m_move_',1,true) or key:find('m_player_',1,true)
@@ -213,14 +263,23 @@ local function main()
  subscriptions[1]=emu.add_machine_post_load_notifier(guard(function() assert(phase=='loading');start() end))
  subscriptions[2]=emu.add_machine_pre_save_notifier(guard(function() if phase=='saving' then emu.pause();saved=true end end))
  emu.register_frame_done(guard(function()
-  assert(#subscriptions==2)
+  assert(#subscriptions==2 and #objective_taps==2)
+  -- Resume before this frame's input-port poll, for both load and continue.
+  -- Resuming in a periodic/post-load callback samples digital buttons at
+  -- different times and shifts later Air Support/grenade presses by a frame.
+  if phase=='arming' then phase='running';emu.unpause();return end
   if phase~='running' then return end
   local frame=m.screens[':screen']:frame_number()
   if frame==last_frame then return end
   assert(frame==last_frame+1,'Frame skipped');last_frame=frame;step=step+1
   local o=observe()
   min_lives=math.min(min_lives,o.lives)
-  if value('m_air_pass_start')~=0 and value('m_air_pass_start')~=air_start then air_used=true end
+  if value('m_air_pass_start')~=0 and value('m_air_pass_start')~=air_start and not air_used then
+   air_used=true;objectives.air_calls=objectives.air_calls+1
+   if o.fort~=0 then objectives.air_fort_stage=o.stage end
+   if o.grenades>16 then objectives.air_overstock_calls=objectives.air_overstock_calls+1 end
+  end
+  air_start=value('m_air_pass_start')
   if o.lives<initial_lives or (o.mode==3 and o.phase==4 and o.player~=255 and o.exit==0) or o.mode~=3 then hurt=true end
   -- Return control as soon as a cutscene hands back to live gameplay. File
   -- replays retain their exact original lengths, including older wait segments.

@@ -70,7 +70,18 @@ exact-input replay and AVI/MP4 recording. The
 [algorithm reference](scripts/commando/ALGORITHM.md) explains candidate inputs,
 ranking, spatial diversity, recovery and verification limits.
 
-The [verified full run](scripts/commando/RESULTS.md) clears all eight stages with
-zero deaths, 196,600 points and seven lives, stopping at the first repeat.
-[Watch the recording](https://youtu.be/RQXzfFkrgN0). All 424 endpoint comparisons
-matched during continuous verification and again during recording.
+The latest [verified run](scripts/commando/RESULTS.md) clears twelve stages with
+no lives lost, 383,900 points and eleven lives remaining. It collects 167 grenades
+from 59 pickups, kills 18 green officers, destroys seven emplacements and calls
+Air Support sixteen times, including once at every stage fort.
+[Watch the twelve-stage recording](https://youtu.be/cwlbgrwp1s0), with boot omitted
+and game audio included. All 729 endpoint comparisons matched during continuous
+verification and again during recording. Eight unique stages are followed by four
+repeated areas. The earlier eight-stage movie and its measurements remain documented.
+
+The search now rewards grenade collection, green-officer kills and grenade hits
+on destructible buildings and emplacements. It requests Air Support at fort
+encounters and when grenade stock exceeds 16. See the
+[collision audit](scripts/commando/COLLISIONS.md) for native truck/soldier contact
+tests and the distinction between a no-death and a no-damage run. The new input
+handoff protocol requires a fresh search; preserve the original tools for old runs.

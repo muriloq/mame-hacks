@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 import shutil
 import mame_worker as runtime
+from search_policy import extend_node
 
 
 def main():
@@ -51,6 +52,7 @@ def main():
         "checks": [],
         "exe_sha256": state["exe_sha256"],
     }
+    replay_node = {"path": [], "elapsed": 0, "air_used": False}
     try:
         for index, segment in enumerate(best["path"]):
             old = json.loads(
@@ -60,6 +62,8 @@ def main():
             observed = worker.job(
                 identifier, "origin" if index == 0 else "=", old["frames"], aim="file:" + segment
             )
+            replay_node = extend_node(replay_node, observed, identifier)
+            report["objectives"] = replay_node["objectives"]
             schema = json.loads(runtime.read_bytes(args.output / "driver-schema.json").decode())
             matched = observed["digest"] == runtime.endpoint_digest(args.search, segment, schema)
             report["checks"].append(

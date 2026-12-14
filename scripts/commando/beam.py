@@ -13,9 +13,28 @@ import sys
 import time
 
 from mame_worker import Worker, atomic_json, digest, endpoint_digest, read_bytes
-from search_policy import candidates, rank, select
+from search_policy import candidates, extend_node, rank, select
 
 HERE = Path(__file__).resolve().parent
+WORKER_PROTOCOL = 2
+
+
+def stage_target(value):
+    """The native completed-stage counter is one byte and must not wrap."""
+    value = int(value)
+    if not 1 <= value <= 255:
+        raise argparse.ArgumentTypeError("target stage must be between 1 and 255")
+    return value
+
+
+def require_compatible_handoff(state):
+    """Do not silently mix legacy button-sampling boundaries with new routes."""
+    if state.get("worker_protocol") != WORKER_PROTOCOL and digest(
+        HERE / "beam.lua"
+    ) not in state.get("worker_revisions", []):
+        raise ValueError(
+            "Input handoff changed; use the original tools for this search or start a fresh search"
+        )
 
 
 def save_partial(output, state):
@@ -52,6 +71,7 @@ def save_partial(output, state):
             "lives": o["lives"],
             "elapsed_frames": best["elapsed"],
             "air_used": best["air_used"],
+            "objectives": best.get("objectives", {}),
             "updated_at": time.time(),
         },
     )
@@ -66,6 +86,7 @@ def setup(args):
         if output.exists() and any(output.iterdir()):
             raise ValueError("Seed output must be new or empty")
         previous = json.loads((args.seed_search / "search-state.json").read_text())
+        require_compatible_handoff(previous)
         if previous["exe_sha256"] != digest(args.exe):
             raise ValueError("Seed executable differs")
         for folder in ("cfg", "state/commando", "nvram", "results", "inputs", "snap"):
@@ -108,6 +129,7 @@ def setup(args):
         }
     elif args.resume:
         state = json.loads((output / "search-state.json").read_text())
+        require_compatible_handoff(state)
         if state["exe_sha256"] != digest(args.exe):
             raise ValueError(
                 "Executable changed; saved search checkpoints require the original executable"
@@ -149,6 +171,8 @@ def setup(args):
             "restarts": 0,
         }
     state["target_stage"] = args.target_stage or state.get("target_stage", 1)
+    state["policy_version"] = 2
+    state["worker_protocol"] = WORKER_PROTOCOL
     state["status"] = "searching"
     state.pop("error", None)
     shutil.copy2(HERE / "beam.lua", output / "beam.lua")
@@ -163,6 +187,7 @@ def verify(worker, output, state):
     """Replay exact inputs from origin with no loads between route segments."""
     best = state["best"]
     checks = []
+    replay_node = {"path": [], "elapsed": 0, "air_used": False}
     for index, segment in enumerate(best["path"]):
         old = json.loads((output / "results" / f"{segment}.json").read_text())
         identifier = f'verify-{state["next_id"]:07d}'
@@ -171,6 +196,7 @@ def verify(worker, output, state):
         result = worker.job(
             identifier, "origin" if index == 0 else "=", old["frames"], aim="file:" + segment
         )
+        replay_node = extend_node(replay_node, result, identifier)
         schema = json.loads(read_bytes(output / "driver-schema.json").decode("utf-8"))
         matched = result["digest"] == endpoint_digest(output, segment, schema)
         checks.append(
@@ -182,7 +208,10 @@ def verify(worker, output, state):
                 "progress": result["progress"],
             }
         )
-        atomic_json(output / "verification.json", {"complete": False, "checks": checks})
+        atomic_json(
+            output / "verification.json",
+            {"complete": False, "checks": checks, "objectives": replay_node["objectives"]},
+        )
         if not matched:
             raise RuntimeError(f"Continuous replay diverged at segment {index}: {segment}")
     final = checks[-1]
@@ -193,9 +222,10 @@ def verify(worker, output, state):
         {
             "complete": True,
             "checks": checks,
-            "level_1_complete": True,
+            "level_1_complete": final["stage"] >= 1,
             "completed_stages": final["stage"],
             "target_stage": state.get("target_stage", 1),
+            "objectives": replay_node["objectives"],
         },
     )
     # Preserve the exact input stream, not just a policy that might change later.
@@ -220,6 +250,7 @@ def verify(worker, output, state):
             "segments": actions,
             "verified_without_intermediate_loads": True,
             "completed_stages": final["stage"],
+            "objectives": replay_node["objectives"],
         },
     )
 
@@ -237,9 +268,8 @@ def main():
     )
     parser.add_argument(
         "--target-stage",
-        type=int,
-        choices=range(1, 9),
-        help="Stop at this stage counter; 8 completes the first cycle",
+        type=stage_target,
+        help="Completed stages (1..255); 8 ends the first cycle, 12 continues four more",
     )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument(
@@ -324,13 +354,7 @@ def main():
                 for (identifier, planned), o in zip(batch, observations):
                     parent, action = planned["parent"], planned["action"]
                     state["jobs"] += 1
-                    node = {
-                        "id": identifier,
-                        "obs": o,
-                        "path": parent["path"] + [identifier],
-                        "elapsed": parent["elapsed"] + o["frames"],
-                        "air_used": parent["air_used"] or o["air_used"],
-                    }
+                    node = extend_node(parent, o, identifier)
                     with (args.output / "journal.jsonl").open("a", encoding="utf-8") as journal:
                         journal.write(
                             json.dumps({"depth": state["depth"], "node": node, "action": action})
@@ -374,7 +398,7 @@ def main():
                 if not nodes:
                     raise RuntimeError("No living alternatives remain")
                 state["stagnant"] += 4
-            state["beam"] = select(nodes, args.width)
+            state["beam"] = select(nodes, args.width, explore=state["stagnant"] >= 6)
             progress = max(n["obs"]["progress"] for n in state["beam"])
             state["stagnant"] = state["stagnant"] + 1 if progress <= old_progress + 2 else 0
             state["depth"] += 1

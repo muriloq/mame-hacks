@@ -41,6 +41,7 @@ Each node contains:
 | `path` | Ordered candidate IDs from the original checkpoint to this node. |
 | `elapsed` | Total input frames along that path. |
 | `air_used` | Whether Air Support actually started anywhere on the path. |
+| `objectives` | Cumulative confirmed pickups, grenade units, officer kills, structure hits/destruction, support calls and stages supported at the fort. |
 
 The resumable state stores a beam of retained alternatives, the highest-ranked
 node ever seen, a coarse progress archive, the current expansion's planned jobs,
@@ -83,7 +84,11 @@ Movement uses 16 clockwise sectors, `0` up, `4` right, `8` down, `12` left, with
 | Always | Move up or remain neutral while aiming straight up. |
 | Fort or stagnation | Move right, left or neutral with a five-sector aim sweep around north. |
 | Stagnant for at least three expansions | Add moves `3, 13, 5, 11, 6, 10` with nearest-target aim. |
+| Stagnant for at least six expansions | Add 120-frame left/right escape macros and reserve frontier slots for alternate lateral lanes. |
 | Cutscene or exit sequence | One neutral-movement, auto-aim wait, up to 240 frames. |
+| Visible grenade pickup | Three short approaches toward the pickup and its neighboring sectors. |
+| Visible green officer | Up/neutral movement with officer-priority aim. |
+| Visible destructible emplacement/building | A short steering approach and, at distances 28–112 with stock available, normal manual-grenade throws. |
 
 Ordinary macros last 60 frames, shortened to 24 when the closest observed enemy
 bullet is less than 48 game-coordinate units away. The Lua worker stops early
@@ -95,9 +100,20 @@ Auto aim recomputes the nearest eligible enemy every frame and quantizes the
 angle to 16 sectors. The sweep changes sector every 12 frames. Analog coordinates
 are centered at 32768 with radius 24000. Tilting aim triggers the driver's normal
 burst fire; the generated manual-fire column stays zero. Air Support is pulsed
-for the first three macro frames until the route has used it successfully, when
-stock is available and support is inactive. The current policy does not request
-manual grenades or deliberately schedule further support passes after the first.
+for three frames when stock exceeds **16**, or at a fort that has not received a
+support call during this route. Stock and an inactive helicopter are required.
+A previous call in another stage does not suppress the next stage's call. A
+manual-grenade branch can defer support to try destroying a nearby structure.
+These are search preferences, not a guarantee of a call when no stock remains.
+
+The helicopter is active for 202 frames. The observation checks its elapsed time;
+a historical nonzero start timestamp must not suppress later calls. The original
+worker resumed immediately from either a post-load or periodic callback, causing
+the first digital button to be sampled on different frames. Worker protocol 2
+arms the first inputs while paused, then unpauses from the next frame-done callback
+before input polling. Repeated calls then match between branching and continuous
+replay. This is a worker correction; the game executable and Air Support mechanics
+are unchanged.
 
 ## Ranking and diversity
 
@@ -114,6 +130,22 @@ Higher rank is better. `search_policy.rank` uses these exact contributions:
 | Route length | `-elapsed * 0.004` |
 | Nearby enemy bullet | `-max(0, 32 - threat) * 0.5` |
 | Air Support used on the route | `20` |
+| Grenade units collected | `900` each |
+| Grenade pickups collected | `1000` each |
+| Green officers killed | `2500` each |
+| Structures destroyed | `5000` each |
+| Confirmed structure hits | `400` each |
+| Distinct stages supported at a fort | `2500` each |
+| Support calls started with stock above 16 | `500` each |
+| Current stock reserve | `min(grenades, 16) * 20` |
+| Approach nearest pickup | `max(0, 160 - distance) * 12` |
+| Approach nearest officer | `max(0, 160 - distance) * 3` |
+| Approach nearest structure, with grenades available | `max(0, 144 - distance) * 4` |
+
+These rewards intentionally justify short detours and expenditure of grenades.
+They count events along a path, so a later stock decrease from a throw or support
+pass does not erase the collection reward. Sibling candidates inherit independent
+totals. The global one-time `air_used` flag remains only for goal compatibility.
 
 Stages dominate the secondary terms. Scrolling is a world-map coordinate and
 can jump at transitions; it is not a percentage or a reliable completion flag.
@@ -128,6 +160,10 @@ Selection first keeps the highest-ranked node in each cell:
 
 If fewer distinct cells exist than beam slots, other ranked candidates fill the
 remaining slots. This is spatial diversity, not full-state deduplication.
+When scrolling stalls for six expansions, selection also preserves the leftmost
+and rightmost living candidates within 96 progress units of the leading stage.
+This lets the route cross a trench or detour around a building even when its
+intermediate proximity reward is worse than staying near the target.
 
 The archive keeps the highest-ranked living node per `(stage, floor(progress /
 128))` bucket. If an expansion has no survivors, the controller retries up to
@@ -154,6 +190,7 @@ memory read taps. Important fields for this ROM/build are:
 | `E100`, `E103..E106`, `E11A` | Player state, fractional position and exit flag. |
 | `E2C0..E3A0`, stride 32 | Enemy-projectile slots for nearest-bullet distance. |
 | `E600..E6E0`, stride 32 | Soldier slots for auto aim. |
+| `E500..E5E0`, stride 32 | General entities: type byte `+13` hex identifies pickups `23`, armed buildings `05`, and emplacements `0E`/`2E`. |
 | `E800..E850`, stride 16 | Eligible object/enemy slots for auto aim. |
 | `EDA0`, `EDA8`, `EDA9` | Lives, BCD grenade stock and completed-stage counter. |
 | `EE91..EE93` | Packed BCD score, multiplied by ten. |
@@ -162,6 +199,17 @@ During each candidate, the worker records minimum lives and rejects a life
 decrease, departure from game mode 3, or a non-live player during phase 4 with no
 exit active. Extra lives are allowed. Air Support activation is observed through
 the driver's pass-start field, rather than inferred from a requested button.
+
+Green officers use soldier type `0A`. Read-only memory-write taps count confirmed
+native pickup awards at `EDA8` (routine `3110`) and live-to-hit transitions in
+enemy records. Two-hit type-5 buildings earn a hit reward on the first hit and
+destruction only once their damage byte `+18` is already nonzero. Scrolling an
+entity off screen, despawning it or merely aiming at it earns no kill reward.
+The taps never return replacement data. Metrics live in Python nodes, not game
+RAM, and reset to zero for each candidate before being accumulated into its path.
+
+“No deaths” means no lost lives under the survival predicate above. It does not
+mean no hit-state writes during a stage exit; see the [collision audit](COLLISIONS.md).
 
 These addresses, slot layouts and predicates are game-specific. Generalizing to
 another ROM needs new observations, controls, survival rules and target detection.
@@ -179,9 +227,10 @@ id  parent  child  frames  move  aim  air  grenade
 ```
 
 `parent` is a checkpoint ID, or `=` to continue the current emulated state without
-loading. `aim` is a numeric sector, `auto`, `sweep`, or `file:<input-id>`. The Lua
-worker neutralizes host inputs, applies the next frame's input and executes a
-frame. It pauses at the endpoint and schedules a checkpoint. A pre-save callback
+loading. `aim` is a numeric sector, `auto`, `sweep`, `officer`, `structure`, or `file:<input-id>`. The Lua
+worker neutralizes host inputs, arms the first input while paused, and resumes
+from frame-done before the input-port poll. Each later frame applies its next
+input at the same boundary. It pauses at the endpoint and schedules a checkpoint. A pre-save callback
 pauses again, and only a later periodic callback publishes results after the save
 has completed. A zero-frame root observation avoids a nested scheduled save in
 the post-load callback. Python does not treat a partially written result as ready.
@@ -212,6 +261,9 @@ emulated time advances while Python is preparing another command.
 Only full success exports concatenated `winning-inputs.tsv` and its run-length
 encoded counterpart `winning-route.json`. Executable SHA-256 must match on resume,
 seed and recording; the original checkpoint hash and Lua revisions are retained.
+Verification and recording also report objective totals reconstructed from the
+actual replay. Pre-priority searches have no stored historical objective totals;
+start a fresh search to optimize the entire route with the new priorities.
 
 `record.py` independently replays the saved best route using the same boundaries
 and comparisons, starts AVI recording after the original gameplay checkpoint

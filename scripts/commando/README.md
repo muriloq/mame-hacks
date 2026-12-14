@@ -9,7 +9,9 @@ rebuild or third-party Python packages. FFmpeg is optional for MP4 export.
   checkpoint protocol, replay verification and known limits.
 - [Determinism experiment](DETERMINISM.md): establish repeatability and create
   the initial checkpoint before searching.
-- [Verified eight-stage result](RESULTS.md): measured result and published movie.
+- [Verified twelve-stage and earlier eight-stage results](RESULTS.md): measured result and published movie.
+- [Collision audit](COLLISIONS.md): native hitboxes, truck/soldier contact tests
+  and the distinction between no lost lives and no damage.
 
 ## Files and responsibilities
 
@@ -21,6 +23,7 @@ rebuild or third-party Python packages. FFmpeg is optional for MP4 export.
 | `mame_worker.py` | Persistent MAME subprocesses, command files, atomic JSON and endpoint signatures. |
 | `beam.lua` | Emulator observations, normal stick/button inputs, scheduled checkpoints and AVI recording. |
 | `record.py` | Replay a saved route, verify its endpoints, record AVI and optionally export/validate MP4. |
+| `../../regtests/commando/support-replay.py` | Explicit local regression comparing branched and continuous inputs across repeated support calls. |
 | `../../regtests/commando/test_*.py` | File-format, input-validation, policy and resume regression tests. |
 
 ## Prerequisites and first checkpoint
@@ -56,8 +59,10 @@ the source checkout; no ROMs, binaries or movies are needed in Git.
 
 `beam.py` runs a persistent headless MAME worker and branches through normal
 16-way twin-stick inputs. It uses scheduled file checkpoints; it never edits RAM,
-adds protection or replenishes supplies. Air Support is requested early so a
-successful route includes its use. The level-1 goal is the actual `EDA9` stage
+adds protection or replenishes supplies. The policy favors collecting grenades,
+killing green officers and using grenades against destructible buildings and
+emplacements. It requests Air Support at fort encounters and when stock exceeds
+16, provided support is inactive and stock is available. The level-1 goal is the actual `EDA9` stage
 counter advancing from zero to one, not a scrolling threshold.
 
 Start from a checkpoint produced by a passing determinism experiment:
@@ -116,6 +121,26 @@ Resume with the same `--output`, `--resume --workers 4`; the saved target is ret
 Use one worker to reduce CPU usage. Every completed candidate is committed to the
 resumable state, including results from concurrent batches.
 
+To continue through twelve stages, use `--target-stage 12`. The counter keeps
+increasing when areas repeat: eight completes the first unique cycle, and twelve
+includes another four stages. Targets from 1 to 255 are accepted; stopping before
+the byte counter wraps keeps completion unambiguous. A verified protocol-2
+level-1 route can seed this longer search without splicing independently started
+games together.
+
+## Twelve-stage tactical run
+
+With a fresh, verified protocol-2 level-1 search, use a separate output directory:
+
+```powershell
+& C:\msys64\ucrt64\bin\python.exe .\scripts\commando\beam.py --exe .\commando.exe --rompath .\roms --seed-search .\runs\commando-tactical-handoff --output .\runs\commando-tactical-12 --target-stage 12 --workers 8 --width 6
+```
+
+Replace `commando-tactical-handoff` with your verified level-1 directory. For an
+interrupted run, use the same output with `--resume --workers 8 --width 6` instead
+of `--seed-search`. The saved target remains twelve. The [measured result](RESULTS.md)
+includes objective totals, replay checks, video and artifact hashes.
+
 ## Record a route
 
 The recorder starts after loading the original gameplay checkpoint, records the
@@ -138,6 +163,12 @@ For the full eight-stage route and MP4 export:
 
 ```powershell
 & C:\msys64\ucrt64\bin\python.exe .\scripts\commando\record.py --exe .\commando.exe --rompath .\roms --search .\runs\commando-beam-all-stages --output .\runs\commando-all-stages-video --ffmpeg .\build-windows\video-tools\ffmpeg.exe
+```
+
+For the twelve-stage run, omitting boot and including audio:
+
+```powershell
+& C:\msys64\ucrt64\bin\python.exe .\scripts\commando\record.py --exe .\commando.exe --rompath .\roms --search .\runs\commando-tactical-12 --output .\runs\commando-tactical-12-video --ffmpeg .\build-windows\video-tools\ffmpeg.exe
 ```
 
 The recorder uses the saved best route, so it can also record partial searches.
@@ -163,6 +194,15 @@ route's emulated length. Seeded searches inherit their prefix's depth/job counts
 `progress.json` reports the highest-ranked route ever found; a transition bonus
 can keep it on a stage-entry checkpoint while the current frontier advances.
 Inspect `search-state.json`'s `beam` to see those current alternatives.
+The `objectives` object reports confirmed grenade units/pickups, officers killed,
+structure hits/destruction, support calls and `air_end_stages` (zero-based).
+The same counters are reconstructed in replay and recording reports.
+
+The multi-call policy uses worker protocol 2 to synchronize the first digital
+input after loading or continuing a checkpoint. It runs on the existing game
+executable. Old worker-protocol searches cannot be resumed or seeded silently;
+keep their original tools and executable, and start a fresh search for the new
+priorities. Objective counters are absent from old saved routes.
 
 Only one controller may write a given output directory. Worker count can change
 on resume; executable bytes must match. Preserve the whole search directory,
@@ -195,3 +235,17 @@ The unit tests do not launch MAME. End-to-end validation requires a compatible
 local executable and ROMs: resume a copy of a completed search to verify its
 entire route, then record to a new directory. This also exercises worker startup,
 checkpoint barriers, binary endpoint comparison and audio/video export.
+
+The repeated-support regression requires a compatible local executable, ROMs and
+a saved route that calls support at least twice:
+
+```powershell
+& C:\msys64\ucrt64\bin\python.exe .\regtests\commando\support-replay.py --exe .\commando.exe --rompath .\roms --search .\runs\commando-tactical-handoff --output .\runs\commando-support-replay
+```
+
+It reloads each parent checkpoint while branching, then replays the same inputs
+continuously from origin and compares endpoints. It never changes the source
+search. `--max-segments 40` selects a short prefix; it must still include at least
+two support calls unless `--min-support-calls` is explicitly changed. This is an
+explicit compatibility experiment, not permission to resume an old search with
+changed executable bytes or a different input-handoff protocol.

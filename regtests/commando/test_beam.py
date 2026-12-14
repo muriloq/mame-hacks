@@ -44,6 +44,12 @@ def node(identifier, x=100, progress=10, stage=0):
 
 
 class BeamPlanning(unittest.TestCase):
+    def test_stage_target_accepts_twelve_and_rejects_counter_wrap(self):
+        self.assertEqual(beam.stage_target("12"), 12)
+        for value in ("0", "256", "-1"):
+            with self.assertRaises(beam.argparse.ArgumentTypeError):
+                beam.stage_target(value)
+
     def test_resume_preserves_pending_cursor_inputs_and_unique_id_sequence(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -51,6 +57,7 @@ class BeamPlanning(unittest.TestCase):
             exe.write_bytes(b"same executable")
             state = {
                 "format": 1,
+                "worker_protocol": 2,
                 "exe_sha256": runtime.digest(exe),
                 "target_stage": 8,
                 "status": "interrupted",
@@ -69,6 +76,12 @@ class BeamPlanning(unittest.TestCase):
             self.assertEqual(resumed["best"]["path"], ["a"])
             self.assertEqual(resumed["target_stage"], 8)
             self.assertNotIn("error", resumed)
+            legacy = dict(state)
+            legacy.pop("worker_protocol")
+            (root / "search-state.json").write_text(json.dumps(legacy))
+            with self.assertRaisesRegex(ValueError, "Input handoff changed"):
+                beam.setup(args)
+            (root / "search-state.json").write_text(json.dumps(state))
             exe.write_bytes(b"different executable")
             with self.assertRaisesRegex(ValueError, "Executable changed"):
                 beam.setup(args)
@@ -92,6 +105,7 @@ class BeamPlanning(unittest.TestCase):
             seed = node("a", stage=1)
             seed["path"] = ["a"]
             old = {
+                "worker_protocol": 2,
                 "exe_sha256": runtime.digest(exe),
                 "checkpoint_sha256": "checkpoint",
                 "best": seed,
@@ -158,11 +172,82 @@ class BeamPlanning(unittest.TestCase):
         c = node("c", x=170, progress=18)
         self.assertEqual([x["id"] for x in policy.select([a, b, c], 2)], ["a", "c"])
 
-    def test_air_support_is_requested_until_used(self):
+    def test_stalled_frontier_preserves_escape_lanes(self):
+        center = [node(str(i), x=100 + i, progress=100) for i in range(8)]
+        left, right = node("left", x=20, progress=90), node("right", x=220, progress=90)
+        kept = policy.select(center + [left, right], 6, explore=True)
+        self.assertIn("left", [n["id"] for n in kept])
+        self.assertIn("right", [n["id"] for n in kept])
+        self.assertEqual(len(kept), 6)
+        actions = policy.candidates(center[0], 6)
+        self.assertTrue(any(a["move"] == 12 and a["frames"] >= 120 for a in actions))
+
+    def test_air_support_is_reserved_for_fort_or_stock_above_sixteen(self):
         a = node("a")
+        self.assertTrue(all(action["air"] == 0 for action in policy.candidates(a, 0)))
+        a["obs"]["fort"] = 1
         self.assertTrue(all(action["air"] == 1 for action in policy.candidates(a, 0)))
         a["air_used"] = True
+        # A global 'used once' flag must not suppress support in later stages.
+        self.assertTrue(all(action["air"] == 1 for action in policy.candidates(a, 0)))
+        a["objectives"] = {"air_end_stages": [0]}
         self.assertTrue(all(action["air"] == 0 for action in policy.candidates(a, 0)))
+        a["obs"]["stage"] = 1
+        self.assertTrue(all(action["air"] == 1 for action in policy.candidates(a, 0)))
+        a["obs"].update(fort=0, grenades=16)
+        self.assertTrue(all(action["air"] == 0 for action in policy.candidates(a, 0)))
+        a["obs"]["grenades"] = 17
+        self.assertTrue(all(action["air"] == 1 for action in policy.candidates(a, 0)))
+        a["obs"]["air_active"] = True
+        self.assertTrue(all(action["air"] == 0 for action in policy.candidates(a, 0)))
+
+    def test_objective_rewards_can_justify_a_short_detour(self):
+        forward = node("forward", progress=100)
+        for metric in ("grenades_collected", "officers_killed", "structures_destroyed"):
+            detour = node("detour", progress=80)
+            detour["objectives"] = {metric: 1}
+            self.assertGreater(policy.rank(detour), policy.rank(forward), metric)
+
+    def test_route_counters_are_cumulative_and_sibling_independent(self):
+        parent = node("parent")
+        parent["path"] = []
+        observation = dict(
+            parent["obs"],
+            frames=24,
+            air_used=True,
+            air_calls=1,
+            air_fort_stage=0,
+            grenades_collected=3,
+            officers_killed=1,
+        )
+        first = policy.extend_node(parent, observation, "first")
+        second = policy.extend_node(first, observation, "second")
+        sibling = policy.extend_node(parent, dict(observation, air_calls=0), "sibling")
+        self.assertEqual(second["objectives"]["grenades_collected"], 6)
+        self.assertEqual(second["objectives"]["air_end_stages"], [0])
+        self.assertEqual(second["objectives"]["air_calls"], 2)
+        self.assertEqual(sibling["objectives"]["air_calls"], 0)
+        self.assertNotIn("objectives", parent)
+
+    def test_pickup_and_priority_targets_add_actions(self):
+        a = node("targets")
+        a["obs"].update(
+            pickup_distance=40,
+            pickup_dx=40,
+            pickup_dy=0,
+            officer_distance=80,
+            officer_dx=0,
+            officer_dy=80,
+            structure_distance=80,
+            structure_dx=0,
+            structure_dy=80,
+        )
+        actions = policy.candidates(a, 0)
+        self.assertTrue(any(x["move"] == 4 and x["frames"] <= 24 for x in actions))
+        self.assertTrue(any(x["aim"] == "officer" for x in actions))
+        self.assertTrue(any(x["aim"] == "structure" and x["grenade"] for x in actions))
+        a["obs"]["grenades"] = 0
+        self.assertFalse(any(x["grenade"] for x in policy.candidates(a, 0)))
 
     def test_end_sequence_waits_for_counter(self):
         a = node("a")
