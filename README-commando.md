@@ -55,3 +55,22 @@ Directions are evenly spaced around the full circle. In **12**, a diagonal stick
 To move in 12 or 16 directions, set **Movement Directions (P1)** to the desired count. The new movement inputs default to controller 1's left-stick X/Y axes; remap them under **Input Assignments (this system)** if needed. The right stick continues to aim independently, and the complete player faces the aiming heading while strafing. A center dead zone stops analog movement; digital movement controls remain available with their original eight directions. Both direction settings can be changed without resetting the game.
 
 The same `mame-hacks.exe` also runs [Choplifter](README-choplifter.md).
+
+## External determinism and beam search
+
+The standalone [determinism runner](scripts/commando/DETERMINISM.md) replays identical
+16-way twin-stick inputs with Air Support from one checkpoint and compares every
+frame. It runs as a normal local Python process, uses isolated settings and
+retains traces and the first differing frame for inspection. Launch instructions
+for PowerShell and MSYS2 are included; no agent or model API is needed.
+
+The [search and recording guide](scripts/commando/README.md) covers resumable
+search through all eight unique stages, parallel workers, partial checkpoints,
+exact-input replay and AVI/MP4 recording. The
+[algorithm reference](scripts/commando/ALGORITHM.md) explains candidate inputs,
+ranking, spatial diversity, recovery and verification limits.
+
+The [verified full run](scripts/commando/RESULTS.md) clears all eight stages with
+zero deaths, 196,600 points and seven lives, stopping at the first repeat.
+[Watch the recording](https://youtu.be/RQXzfFkrgN0). All 424 endpoint comparisons
+matched during continuous verification and again during recording.
